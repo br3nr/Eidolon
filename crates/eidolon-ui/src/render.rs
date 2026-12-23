@@ -7,6 +7,7 @@
 use eidolon_gfx::{color, FontWeight, TextAlign};
 use eidolon_hal::{Rect, RefreshMode};
 use eidolon_library::{BookFormat, BookRecord, ShelfKind};
+use eidolon_notes::{draw_template, render_stroke, PageTemplate, PenTool};
 use eidolon_reader::ReaderKind;
 
 use crate::components::{
@@ -1155,33 +1156,184 @@ fn draw_sketch_pad(app: &mut EidolonApp, heading: &str) {
 
 fn draw_notes_preview(app: &mut EidolonApp) {
     let w = app.canvas.width() as i32;
-    let y0 = CONTENT_Y + 30;
-    app.atlas.draw_text_ex(
+    let h = app.canvas.height() as i32;
+    let row1_y = CONTENT_Y + 20;
+    let row_h = 58u32;
+
+    // Row 1: Notebook selector tabs + page stepper
+    let mut nx = MARGIN_X;
+    let nbs = app.notebooks.clone();
+    for (idx, nb) in nbs.iter().take(3).enumerate() {
+        let bw = 228u32;
+        let active = idx == app.active_notebook_idx;
+        let label = nb.title.to_ascii_uppercase();
+        ui::button(
+            &mut app.canvas,
+            &mut app.atlas,
+            &mut app.hits,
+            Rect::new(nx, row1_y, bw, row_h),
+            &label,
+            if active { ButtonVariant::Default } else { ButtonVariant::Outline },
+            19.0,
+            Action::NotesSelectNotebook(idx),
+        );
+        nx += bw as i32 + 10;
+    }
+    ui::button(
         &mut app.canvas,
-        "NOTES STUDIO // MPP 2.0 VECTOR PAD",
-        MARGIN_X,
-        y0,
-        UI_FONT,
-        FontWeight::Bold,
-        30.0,
-        theme::FOREGROUND,
-        TextAlign::Left,
-    );
-    app.atlas.draw_text_ex(
-        &mut app.canvas,
-        "Direct A2 stroke blitting live below — full notebooks, templates & SVG export landing next.",
-        MARGIN_X,
-        y0 + 48,
-        BODY_FONT,
-        FontWeight::Regular,
-        25.0,
-        theme::MUTED_FOREGROUND,
-        TextAlign::Left,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(nx, row1_y, 118, row_h),
+        "+ NEW",
+        ButtonVariant::Secondary,
+        19.0,
+        Action::NotesNewNotebook,
     );
 
-    let full_pad = Rect::new(MARGIN_X, y0 + 172, (w - MARGIN_X * 2) as u32, 1480);
-    app.sketch_rect = full_pad;
-    draw_sketch_pad(app, "QUICK SCRATCHPAD");
+    // Right page controls on Row 1
+    let total_pages = app.active_notebook().map(|n| n.page_count).unwrap_or(1);
+    let add_r = Rect::new(w - MARGIN_X - 120, row1_y, 120, row_h);
+    let next_r = Rect::new(add_r.x - 10 - 76, row1_y, 76, row_h);
+    let pg_r = Rect::new(next_r.x - 10 - 134, row1_y, 134, row_h);
+    let prev_r = Rect::new(pg_r.x - 10 - 76, row1_y, 76, row_h);
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        prev_r,
+        "<",
+        ButtonVariant::Outline,
+        22.0,
+        Action::NotesPrevPage,
+    );
+    ui::badge(
+        &mut app.canvas,
+        &mut app.atlas,
+        pg_r,
+        &format!("P.{:02}/{:02}", app.active_note_page + 1, total_pages),
+        BadgeVariant::Secondary,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        next_r,
+        ">",
+        ButtonVariant::Outline,
+        22.0,
+        Action::NotesNextPage,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        add_r,
+        "+ PAGE",
+        ButtonVariant::Outline,
+        19.0,
+        Action::NotesAddPage,
+    );
+
+    // Row 2: Stylus tools + Template + Undo / Clear / Export SVG
+    let row2_y = row1_y + row_h as i32 + 14;
+    let mut tx = MARGIN_X;
+    for tool in PenTool::ALL {
+        let tw = 122u32;
+        ui::button(
+            &mut app.canvas,
+            &mut app.atlas,
+            &mut app.hits,
+            Rect::new(tx, row2_y, tw, row_h),
+            tool.label(),
+            if app.active_pen_tool == tool {
+                ButtonVariant::Default
+            } else {
+                ButtonVariant::Outline
+            },
+            19.0,
+            Action::NotesSelectTool(tool),
+        );
+        tx += tw as i32 + 10;
+    }
+
+    let tmpl = app
+        .active_notebook()
+        .map(|n| n.template)
+        .unwrap_or(PageTemplate::Cornell);
+    let tmpl_r = Rect::new(tx + 12, row2_y, 210, row_h);
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        tmpl_r,
+        &format!("TMPL:{}", tmpl.label()),
+        ButtonVariant::Secondary,
+        19.0,
+        Action::NotesCycleTemplate,
+    );
+
+    let svg_r = Rect::new(w - MARGIN_X - 188, row2_y, 188, row_h);
+    let clr_r = Rect::new(svg_r.x - 10 - 118, row2_y, 118, row_h);
+    let undo_r = Rect::new(clr_r.x - 10 - 118, row2_y, 118, row_h);
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        undo_r,
+        "UNDO",
+        ButtonVariant::Outline,
+        19.0,
+        Action::NotesUndo,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        clr_r,
+        "CLEAR",
+        ButtonVariant::Outline,
+        19.0,
+        Action::NotesClearPage,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        svg_r,
+        "EXPORT SVG",
+        ButtonVariant::Default,
+        19.0,
+        Action::NotesExportSvg,
+    );
+
+    // Main vector drawing surface
+    let pad_y = row2_y + row_h as i32 + 18;
+    let pad_h = (h - pad_y - 66).max(400) as u32;
+    let pad_r = Rect::new(MARGIN_X, pad_y, (w - MARGIN_X * 2) as u32, pad_h);
+    app.sketch_rect = pad_r;
+
+    draw_template(&mut app.canvas, pad_r, tmpl);
+    for stroke in &app.active_note_strokes {
+        render_stroke(&mut app.canvas, pad_r, stroke);
+    }
+
+    // Bottom status bar
+    let status = format!(
+        "{}  //  {} STROKES",
+        app.notes_status,
+        app.active_note_strokes.len()
+    );
+    app.atlas.draw_text_ellipsis_ex(
+        &mut app.canvas,
+        &status,
+        MARGIN_X,
+        h - 46,
+        w - MARGIN_X * 2,
+        UI_FONT,
+        FontWeight::Regular,
+        19.0,
+        theme::MUTED_FOREGROUND,
+    );
 }
 
 fn draw_addons_preview(app: &mut EidolonApp) {

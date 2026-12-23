@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use eidolon_gfx::{color, Canvas, FontAtlas};
+use eidolon_gfx::{Canvas, FontAtlas};
 use eidolon_hal::{
     Button, DeviceInfo, Display, InputEvent, Rect, RefreshMode, RefreshReport, SystemControl,
     SystemStatus, TouchPhase,
@@ -10,6 +10,7 @@ use eidolon_hal::{
 use eidolon_library::{
     load_thumbnail, BookRecord, LibraryDb, LibraryFilter, RawThumbnail, ShelfKind, SortOrder,
 };
+use eidolon_notes::{export_page_svg, Notebook, NotesDb, PageTemplate, PenTool, StrokePoint, VectorStroke};
 use eidolon_reader::{BookSession, MangaOptions, PageRender, ReaderKind, ReaderPrefs};
 
 use crate::render;
@@ -91,6 +92,16 @@ pub enum Action {
     ExitToNickel,
     BenchRefresh(RefreshMode),
     ClearSketch,
+    NotesSelectNotebook(usize),
+    NotesNewNotebook,
+    NotesSelectTool(PenTool),
+    NotesCycleTemplate,
+    NotesPrevPage,
+    NotesNextPage,
+    NotesAddPage,
+    NotesUndo,
+    NotesClearPage,
+    NotesExportSvg,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +148,16 @@ pub struct EidolonApp {
     pub bench_toggle: bool,
     pub sketch_rect: Rect,
     pub sketch_strokes: Vec<StrokeSegment>,
+    pub notes_db: NotesDb,
+    pub notes_export_dir: PathBuf,
+    pub notebooks: Vec<Notebook>,
+    pub active_notebook_idx: usize,
+    pub active_note_page: u32,
+    pub active_pen_tool: PenTool,
+    pub active_note_strokes: Vec<VectorStroke>,
+    pub notes_status: String,
+    active_stroke_buf: Vec<StrokePoint>,
+    active_stroke_tool: PenTool,
     last_pen_pos: Option<(i32, i32)>,
     pub hits: Vec<HitTarget>,
     thumb_cache: HashMap<PathBuf, Option<RawThumbnail>>,
@@ -159,6 +180,13 @@ impl EidolonApp {
         };
         let books = db.list(&filter)?;
         let canvas = Canvas::new(device_info.width, device_info.height);
+        let notes_db = NotesDb::open_in_memory()?;
+        let notebooks = notes_db.list_notebooks()?;
+        let active_note_strokes = if let Some(nb) = notebooks.first() {
+            notes_db.load_strokes(nb.id, 0)?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             screen: Screen::Library,
             view_mode: LibraryViewMode::Grid,
@@ -179,8 +207,18 @@ impl EidolonApp {
             turns_since_flash: 0,
             bench_counter: 0,
             bench_toggle: false,
-            sketch_rect: Rect::new(48, 1280, 1344, 560),
+            sketch_rect: Rect::new(44, 1280, 1352, 568),
             sketch_strokes: Vec::new(),
+            notes_db,
+            notes_export_dir: PathBuf::from("out/notes"),
+            notebooks,
+            active_notebook_idx: 0,
+            active_note_page: 0,
+            active_pen_tool: PenTool::MediumPen,
+            active_note_strokes,
+            notes_status: "MPP 2.0 A2 direct ink active — strokes auto-save to SQLite".to_string(),
+            active_stroke_buf: Vec::new(),
+            active_stroke_tool: PenTool::MediumPen,
             last_pen_pos: None,
             hits: Vec::new(),
             thumb_cache: HashMap::new(),
@@ -188,6 +226,30 @@ impl EidolonApp {
             canvas,
             needs_redraw: Some(RefreshMode::FullClear),
         })
+    }
+
+    /// Attach a persistent on-device SQLite notes database and SVG export path.
+    pub fn attach_notes_storage(&mut self, db_path: &std::path::Path, export_dir: PathBuf) -> Result<()> {
+        self.notes_db = NotesDb::open(db_path)?;
+        self.notes_export_dir = export_dir;
+        self.notebooks = self.notes_db.list_notebooks()?;
+        self.active_notebook_idx = 0;
+        self.active_note_page = 0;
+        self.reload_active_note_strokes()?;
+        Ok(())
+    }
+
+    pub fn active_notebook(&self) -> Option<&Notebook> {
+        self.notebooks.get(self.active_notebook_idx)
+    }
+
+    fn reload_active_note_strokes(&mut self) -> Result<()> {
+        if let Some(nb) = self.notebooks.get(self.active_notebook_idx) {
+            self.active_note_strokes = self.notes_db.load_strokes(nb.id, self.active_note_page)?;
+        } else {
+            self.active_note_strokes.clear();
+        }
+        Ok(())
     }
 
     pub fn items_per_page(&self) -> usize {
@@ -307,11 +369,23 @@ impl EidolonApp {
         eraser: bool,
         display: &mut dyn Display,
     ) -> Result<()> {
+        let in_notes = self.screen == Screen::Notes;
+        let tool = if eraser {
+            PenTool::Eraser
+        } else if in_notes {
+            self.active_pen_tool
+        } else {
+            PenTool::MediumPen
+        };
+        let rel_x = (x - self.sketch_rect.x).clamp(0, i32::from(i16::MAX)) as i16;
+        let rel_y = (y - self.sketch_rect.y).clamp(0, i32::from(i16::MAX)) as i16;
+
         match phase {
             TouchPhase::Down => {
                 self.last_pen_pos = Some((x, y));
-                let radius = if eraser { 16 } else { (pressure / 900).clamp(2, 6) as i32 };
-                let gray = if eraser { color::WHITE } else { color::BLACK };
+                let width = tool.stroke_width(pressure);
+                let radius = (width / 2).max(1);
+                let gray = tool.gray();
                 self.canvas.fill_circle(x, y, radius, gray);
                 let dirty = Rect::new(
                     x - radius - 2,
@@ -320,22 +394,32 @@ impl EidolonApp {
                     ((radius + 2) * 2) as u32,
                 );
                 self.canvas.mark_dirty(dirty, RefreshMode::FastA2);
-                self.sketch_strokes.push(StrokeSegment {
-                    x0: x,
-                    y0: y,
-                    x1: x,
-                    y1: y,
-                    width: radius * 2,
-                    erase: eraser,
-                });
+                if in_notes {
+                    self.active_stroke_buf.clear();
+                    self.active_stroke_tool = tool;
+                    self.active_stroke_buf.push(StrokePoint {
+                        x: rel_x,
+                        y: rel_y,
+                        pressure,
+                    });
+                } else {
+                    self.sketch_strokes.push(StrokeSegment {
+                        x0: x,
+                        y0: y,
+                        x1: x,
+                        y1: y,
+                        width,
+                        erase: tool == PenTool::Eraser,
+                    });
+                }
                 if let Some(r) = self.canvas.flush(display)? {
                     self.last_refresh = Some(r);
                 }
             }
             TouchPhase::Move => {
                 let (x0, y0) = self.last_pen_pos.unwrap_or((x, y));
-                let width = if eraser { 28 } else { (pressure / 450).clamp(3, 10) as i32 };
-                let gray = if eraser { color::WHITE } else { color::BLACK };
+                let width = tool.stroke_width(pressure);
+                let gray = tool.gray();
                 self.canvas.draw_line(x0, y0, x, y, width, gray);
                 let pad = width + 4;
                 let min_x = x0.min(x) - pad;
@@ -346,14 +430,22 @@ impl EidolonApp {
                     Rect::new(min_x, min_y, (max_x - min_x) as u32, (max_y - min_y) as u32),
                     RefreshMode::FastA2,
                 );
-                self.sketch_strokes.push(StrokeSegment {
-                    x0,
-                    y0,
-                    x1: x,
-                    y1: y,
-                    width,
-                    erase: eraser,
-                });
+                if in_notes {
+                    self.active_stroke_buf.push(StrokePoint {
+                        x: rel_x,
+                        y: rel_y,
+                        pressure,
+                    });
+                } else {
+                    self.sketch_strokes.push(StrokeSegment {
+                        x0,
+                        y0,
+                        x1: x,
+                        y1: y,
+                        width,
+                        erase: tool == PenTool::Eraser,
+                    });
+                }
                 self.last_pen_pos = Some((x, y));
                 if let Some(r) = self.canvas.flush(display)? {
                     self.last_refresh = Some(r);
@@ -361,6 +453,22 @@ impl EidolonApp {
             }
             TouchPhase::Up => {
                 self.last_pen_pos = None;
+                if in_notes && !self.active_stroke_buf.is_empty() {
+                    if let Some(nb_id) = self.active_notebook().map(|n| n.id) {
+                        let pts = std::mem::take(&mut self.active_stroke_buf);
+                        let id = self.notes_db.save_stroke(
+                            nb_id,
+                            self.active_note_page,
+                            self.active_stroke_tool,
+                            &pts,
+                        )?;
+                        self.active_note_strokes.push(VectorStroke {
+                            id,
+                            tool: self.active_stroke_tool,
+                            points: pts,
+                        });
+                    }
+                }
             }
         }
         Ok(())
@@ -656,6 +764,98 @@ impl EidolonApp {
             Action::ClearSketch => {
                 self.sketch_strokes.clear();
                 self.force_redraw(RefreshMode::FastDu);
+            }
+            Action::NotesSelectNotebook(idx) => {
+                if idx < self.notebooks.len() {
+                    self.active_notebook_idx = idx;
+                    self.active_note_page = 0;
+                    self.reload_active_note_strokes()?;
+                    self.force_redraw(RefreshMode::FastDu);
+                }
+            }
+            Action::NotesNewNotebook => {
+                let next_num = self.notebooks.len() + 1;
+                let title = format!("Notebook {:02}", next_num);
+                self.notes_db.create_notebook(&title, PageTemplate::DotGrid)?;
+                self.notebooks = self.notes_db.list_notebooks()?;
+                self.active_notebook_idx = self.notebooks.len().saturating_sub(1);
+                self.active_note_page = 0;
+                self.reload_active_note_strokes()?;
+                self.notes_status = format!("Created {title}");
+                self.force_redraw(RefreshMode::FastDu);
+            }
+            Action::NotesSelectTool(tool) => {
+                self.active_pen_tool = tool;
+                self.notes_status = format!("Tool: {}", tool.label());
+                self.force_redraw(RefreshMode::FastA2);
+            }
+            Action::NotesCycleTemplate => {
+                if let Some(nb) = self.notebooks.get_mut(self.active_notebook_idx) {
+                    let next = nb.template.next();
+                    nb.template = next;
+                    let nb_id = nb.id;
+                    self.notes_db.set_template(nb_id, next)?;
+                    self.notes_status = format!("Template: {}", next.label());
+                    self.force_redraw(RefreshMode::FastDu);
+                }
+            }
+            Action::NotesPrevPage => {
+                if self.active_note_page > 0 {
+                    self.active_note_page -= 1;
+                    self.reload_active_note_strokes()?;
+                    self.force_redraw(RefreshMode::PartialGray);
+                }
+            }
+            Action::NotesNextPage => {
+                if let Some(nb) = self.notebooks.get(self.active_notebook_idx) {
+                    if self.active_note_page + 1 < nb.page_count {
+                        self.active_note_page += 1;
+                        self.reload_active_note_strokes()?;
+                        self.force_redraw(RefreshMode::PartialGray);
+                    }
+                }
+            }
+            Action::NotesAddPage => {
+                if let Some(nb) = self.notebooks.get_mut(self.active_notebook_idx) {
+                    let nb_id = nb.id;
+                    let new_total = self.notes_db.add_page(nb_id)?;
+                    nb.page_count = new_total;
+                    self.active_note_page = new_total - 1;
+                    self.reload_active_note_strokes()?;
+                    self.notes_status = format!("Added Page {new_total:02}");
+                    self.force_redraw(RefreshMode::FastDu);
+                }
+            }
+            Action::NotesUndo => {
+                if let Some(nb_id) = self.active_notebook().map(|n| n.id) {
+                    if self.notes_db.undo_last_stroke(nb_id, self.active_note_page)? {
+                        self.reload_active_note_strokes()?;
+                        self.notes_status = "Undid last stroke".to_string();
+                        self.force_redraw(RefreshMode::FastDu);
+                    }
+                }
+            }
+            Action::NotesClearPage => {
+                if let Some(nb_id) = self.active_notebook().map(|n| n.id) {
+                    self.notes_db.clear_page(nb_id, self.active_note_page)?;
+                    self.active_note_strokes.clear();
+                    self.notes_status = "Cleared page".to_string();
+                    self.force_redraw(RefreshMode::FullClear);
+                }
+            }
+            Action::NotesExportSvg => {
+                if let Some(nb) = self.active_notebook().cloned() {
+                    let out = export_page_svg(
+                        &self.notes_export_dir,
+                        &nb.title,
+                        self.active_note_page,
+                        self.sketch_rect.w,
+                        self.sketch_rect.h,
+                        &self.active_note_strokes,
+                    )?;
+                    self.notes_status = format!("Exported SVG -> {}", out.display());
+                    self.force_redraw(RefreshMode::FastDu);
+                }
             }
         }
         Ok(AppSignal::Continue)

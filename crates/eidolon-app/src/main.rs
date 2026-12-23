@@ -82,6 +82,10 @@ fn run_kobo(args: &[String]) -> Result<()> {
 
     // Paint the UI IMMEDIATELY from cached SQLite records before scanning onboard storage.
     let mut app = EidolonApp::new(info, sys.status(), input.probe_summary(), &db)?;
+    let _ = app.attach_notes_storage(
+        &data_dir.join("notes.db"),
+        books_root.join("EidolonNotes"),
+    );
     app.scanning = true;
     if let Some(report) = app.render_and_flush(&mut display)? {
         eprintln!(
@@ -230,8 +234,31 @@ fn run_sim_snapshots(out_dir: PathBuf, lib_dir: Option<PathBuf>) -> Result<()> {
     }
     display.save_png(&out_dir.join("06_hardware_bench.png"))?;
 
-    // 7. Notes Preview
+    // 7. Notes Studio (Cornell template + live stylus strokes + vector persistence)
     app.apply_action(Action::SwitchScreen(Screen::Notes), &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    let note_pts = [
+        (460, 560, TouchPhase::Down),
+        (600, 520, TouchPhase::Move),
+        (760, 580, TouchPhase::Move),
+        (960, 530, TouchPhase::Move),
+        (1140, 570, TouchPhase::Up),
+    ];
+    for (x, y, phase) in note_pts {
+        app.handle_event(
+            InputEvent::Stylus(StylusEvent {
+                x,
+                y,
+                pressure: 2600,
+                side_button: false,
+                eraser: false,
+                phase,
+            }),
+            &db,
+            &mut display,
+            &mut sys,
+        )?;
+    }
     app.render_and_flush(&mut display)?;
     display.save_png(&out_dir.join("07_notes_preview.png"))?;
 

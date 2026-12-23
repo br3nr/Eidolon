@@ -188,6 +188,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "eidolon-notes"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eidolon-gfx",
+ "eidolon-hal",
+ "rusqlite",
+ "serde",
+]
+
+[[package]]
 name = "eidolon-reader"
 version = "0.1.0"
 dependencies = [
@@ -217,6 +228,8 @@ dependencies = [
  "eidolon-gfx",
  "eidolon-hal",
  "eidolon-library",
+ "eidolon-notes",
+ "eidolon-reader",
  "eidolon-sim",
 ]
 
