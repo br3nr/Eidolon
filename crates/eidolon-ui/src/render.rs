@@ -1987,8 +1987,8 @@ fn draw_reader_hud(app: &mut EidolonApp) {
         }
         ReaderKind::Manga => {
             let opts = app.manga_opts;
-            let gap = 14;
-            let cw = ((w - MARGIN_X * 2 - gap * 4) / 5) as u32;
+            let gap = 12;
+            let cw = ((w - MARGIN_X * 2 - gap * 5) / 6) as u32;
             ui::button(
                 &mut app.canvas,
                 &mut app.atlas,
@@ -2000,7 +2000,7 @@ fn draw_reader_hud(app: &mut EidolonApp) {
                 } else {
                     ButtonStyle::Hairline
                 },
-                21.0,
+                20.0,
                 Action::MangaToggleCrop,
             );
             ui::button(
@@ -2009,9 +2009,9 @@ fn draw_reader_hud(app: &mut EidolonApp) {
                 &mut app.hits,
                 Rect::new(MARGIN_X + (cw as i32 + gap), ctrl_y, cw, 62),
                 if opts.split_spreads {
-                    "Spreads: Split"
+                    "Split: On"
                 } else {
-                    "Spreads: Full"
+                    "Split: Off"
                 },
                 if opts.split_spreads {
                     ButtonStyle::Ink
@@ -2028,7 +2028,7 @@ fn draw_reader_hud(app: &mut EidolonApp) {
                 Rect::new(MARGIN_X + (cw as i32 + gap) * 2, ctrl_y, cw, 62),
                 if opts.rtl { "Order: RTL" } else { "Order: LTR" },
                 ButtonStyle::Hairline,
-                21.0,
+                20.0,
                 Action::MangaToggleRtl,
             );
             ui::button(
@@ -2042,7 +2042,7 @@ fn draw_reader_hud(app: &mut EidolonApp) {
                     "16-gray"
                 },
                 ButtonStyle::Hairline,
-                21.0,
+                20.0,
                 Action::MangaToggleDither,
             );
             ui::button(
@@ -2052,8 +2052,23 @@ fn draw_reader_hud(app: &mut EidolonApp) {
                 Rect::new(MARGIN_X + (cw as i32 + gap) * 4, ctrl_y, cw, 62),
                 &format!("Gamma {:.1}", opts.gamma),
                 ButtonStyle::Hairline,
-                21.0,
+                20.0,
                 Action::MangaGammaDelta(2),
+            );
+            let flash_n = app.settings.manga_flash_every.max(1);
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(MARGIN_X + (cw as i32 + gap) * 5, ctrl_y, cw, 62),
+                &format!("Clear: {flash_n}p"),
+                if flash_n == 1 {
+                    ButtonStyle::Ink
+                } else {
+                    ButtonStyle::Hairline
+                },
+                20.0,
+                Action::MangaCycleFlash,
             );
         }
     }

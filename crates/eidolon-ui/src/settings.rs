@@ -16,9 +16,16 @@ pub struct UserSettings {
     pub manga_rtl: bool,
     pub manga_gamma: f32,
     pub manga_atkinson: bool,
+    /// Full anti-ghosting flash cadence in manga mode (1, 2, 3, or 6 pages; default 3).
+    #[serde(default = "default_manga_flash_every")]
+    pub manga_flash_every: u8,
     /// Idle minutes before rendering the book-cover sleep screen & suspending (0 = Off).
     pub auto_sleep_mins: u16,
     pub list_view: bool,
+}
+
+fn default_manga_flash_every() -> u8 {
+    3
 }
 
 impl Default for UserSettings {
@@ -31,6 +38,7 @@ impl Default for UserSettings {
             manga_rtl: true,
             manga_gamma: 1.6,
             manga_atkinson: false,
+            manga_flash_every: 3,
             auto_sleep_mins: 10,
             list_view: false,
         }
@@ -83,6 +91,15 @@ impl UserSettings {
             15 => 30,
             30 => 0,
             _ => 5,
+        };
+    }
+
+    pub fn cycle_manga_flash(&mut self) {
+        self.manga_flash_every = match self.manga_flash_every {
+            1 => 2,
+            2 => 3,
+            3 => 6,
+            _ => 1,
         };
     }
 

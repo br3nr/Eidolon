@@ -1,7 +1,7 @@
 //! Unified `BookSession` with sliding-window `N±1` pre-rendered grayscale bitmap
 //! caching and background lookahead worker for instant page turns.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -52,6 +52,7 @@ pub struct BookSession {
     pub current_page: usize,
     backend: SessionBackend,
     cache: Arc<Mutex<HashMap<usize, Arc<Vec<u8>>>>>,
+    in_flight: Arc<Mutex<HashSet<usize>>>,
 }
 
 impl BookSession {
@@ -148,6 +149,7 @@ impl BookSession {
             current_page: 0,
             backend,
             cache: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let total = session.total_pages();
@@ -332,6 +334,7 @@ impl BookSession {
         let neighbors: Vec<usize> = [
             center.checked_add(1),
             center.checked_add(2),
+            center.checked_add(3),
             center.checked_sub(1),
         ]
         .into_iter()
@@ -359,19 +362,32 @@ impl BookSession {
                 }
             }
             SessionBackend::Manga { volume } => {
-                // Offload CBZ decode + KCC resize/dithering to background worker thread.
+                // Deduplicate in-flight decodes so rapid page turns never spawn
+                // competing ARM threads decoding the same manga page twice.
+                let to_decode: Vec<usize> = {
+                    let cache_guard = self.cache.lock().unwrap();
+                    let mut inflight = self.in_flight.lock().unwrap();
+                    neighbors
+                        .into_iter()
+                        .filter(|p| !cache_guard.contains_key(p) && inflight.insert(*p))
+                        .collect()
+                };
+                if to_decode.is_empty() {
+                    return;
+                }
                 let vol = volume.clone();
                 let cache = self.cache.clone();
+                let in_flight = self.in_flight.clone();
                 let w = self.width;
                 let h = self.height;
                 std::thread::spawn(move || {
-                    for p in neighbors {
-                        if cache.lock().unwrap().contains_key(&p) {
-                            continue;
+                    for p in to_decode {
+                        if !cache.lock().unwrap().contains_key(&p) {
+                            if let Ok(buf) = vol.render_page(p, w, h) {
+                                cache.lock().unwrap().insert(p, Arc::new(buf));
+                            }
                         }
-                        if let Ok(buf) = vol.render_page(p, w, h) {
-                            cache.lock().unwrap().insert(p, Arc::new(buf));
-                        }
+                        in_flight.lock().unwrap().remove(&p);
                     }
                 });
             }

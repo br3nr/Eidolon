@@ -97,6 +97,7 @@ pub enum Action {
     MangaToggleRtl,
     MangaToggleDither,
     MangaGammaDelta(i8),
+    MangaCycleFlash,
     AdjustBrightness(i8),
     SetBrightness(u8),
     AdjustWarmth(i8),
@@ -1003,6 +1004,12 @@ impl EidolonApp {
                 self.save_settings();
                 self.refresh_manga_session(db)?;
             }
+            Action::MangaCycleFlash => {
+                self.settings.cycle_manga_flash();
+                self.save_settings();
+                self.turns_since_flash = 0;
+                self.force_redraw(RefreshMode::PartialGray);
+            }
             Action::AdjustBrightness(delta) => {
                 let next = (i16::from(self.system_status.frontlight_brightness) + i16::from(delta))
                     .clamp(0, 100) as u8;
@@ -1285,6 +1292,7 @@ impl EidolonApp {
         if target == session.current_page {
             return Ok(());
         }
+        let is_manga = session.kind == ReaderKind::Manga;
         session.go_to_page(target);
         let rendered = session.render_current_page(&mut self.atlas)?;
         self.reader_page = Some(rendered);
@@ -1292,7 +1300,12 @@ impl EidolonApp {
         self.reload_reader_extras(db);
 
         self.turns_since_flash += 1;
-        let mode = if self.turns_since_flash >= 6 {
+        let flash_every = if is_manga {
+            u32::from(self.settings.manga_flash_every.max(1))
+        } else {
+            6
+        };
+        let mode = if self.turns_since_flash >= flash_every {
             self.turns_since_flash = 0;
             RefreshMode::FullClear
         } else {
