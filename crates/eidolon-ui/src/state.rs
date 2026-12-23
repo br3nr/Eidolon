@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eidolon_addons::{
@@ -188,7 +189,9 @@ pub struct EidolonApp {
     pub addons_status: String,
     active_stroke_buf: Vec<StrokePoint>,
     active_stroke_tool: PenTool,
+    active_stroke_bounds: Option<Rect>,
     last_pen_pos: Option<(i32, i32)>,
+    last_ink_flush: Instant,
     pub hits: Vec<HitTarget>,
     thumb_cache: HashMap<PathBuf, Option<RawThumbnail>>,
     pub atlas: FontAtlas,
@@ -262,7 +265,9 @@ impl EidolonApp {
             addons_status: "Edit /mnt/onboard/.adds/eidolon/addons.json to add OPDS or manifest.json URLs.".to_string(),
             active_stroke_buf: Vec::new(),
             active_stroke_tool: PenTool::MediumPen,
+            active_stroke_bounds: None,
             last_pen_pos: None,
+            last_ink_flush: Instant::now(),
             hits: Vec::new(),
             thumb_cache: HashMap::new(),
             atlas: FontAtlas::new(),
@@ -418,14 +423,28 @@ impl EidolonApp {
         });
     }
 
+    /// True while a finger or stylus stroke is currently held down on a drawing surface.
+    pub fn is_drawing_active(&self) -> bool {
+        self.last_pen_pos.is_some()
+    }
+
     /// Render the current UI into the canvas and flush dirty regions to `display`.
+    /// While a live stroke is actively moving, coalesces fast A2 flushes to ~40ms
+    /// intervals so the Allwinner Sunxi EPDC never drops overlapping tiny updates.
     pub fn render_and_flush(&mut self, display: &mut dyn Display) -> Result<Option<RefreshReport>> {
         if let Some(mode) = self.needs_redraw.take() {
             render::render_app(self, mode);
+        } else if self.last_pen_pos.is_some()
+            && self.last_ink_flush.elapsed() < Duration::from_millis(40)
+        {
+            return Ok(None);
         }
         let report = self.canvas.flush(display)?;
         if let Some(r) = report {
             self.last_refresh = Some(r);
+            if r.mode == RefreshMode::FastA2 {
+                self.last_ink_flush = Instant::now();
+            }
         }
         Ok(report)
     }
@@ -495,7 +514,7 @@ impl EidolonApp {
                         return self.apply_action(action, db, display, sys);
                     } else if self.overlay != Overlay::None {
                         self.overlay = Overlay::None;
-                        self.force_redraw(RefreshMode::FastDu);
+                        self.force_redraw(RefreshMode::PartialGray);
                     }
                 }
             }
@@ -538,12 +557,14 @@ impl EidolonApp {
                 let radius = (width / 2).max(1);
                 let gray = tool.gray();
                 self.canvas.fill_circle(x, y, radius, gray);
+                let pad = radius + 8;
                 let dirty = Rect::new(
-                    x - radius - 2,
-                    y - radius - 2,
-                    ((radius + 2) * 2) as u32,
-                    ((radius + 2) * 2) as u32,
+                    x - pad,
+                    y - pad,
+                    (pad * 2) as u32,
+                    (pad * 2) as u32,
                 );
+                self.active_stroke_bounds = Some(dirty);
                 self.canvas.mark_dirty(dirty, RefreshMode::FastA2);
                 if in_notes || in_reader {
                     self.active_stroke_buf.clear();
@@ -565,6 +586,7 @@ impl EidolonApp {
                 }
                 if let Some(r) = self.canvas.flush(display)? {
                     self.last_refresh = Some(r);
+                    self.last_ink_flush = Instant::now();
                 }
             }
             TouchPhase::Move => {
@@ -572,15 +594,22 @@ impl EidolonApp {
                 let width = tool.stroke_width(pressure);
                 let gray = tool.gray();
                 self.canvas.draw_line(x0, y0, x, y, width, gray);
-                let pad = width + 4;
+                let pad = width + 8;
                 let min_x = x0.min(x) - pad;
                 let min_y = y0.min(y) - pad;
                 let max_x = x0.max(x) + pad;
                 let max_y = y0.max(y) + pad;
-                self.canvas.mark_dirty(
-                    Rect::new(min_x, min_y, (max_x - min_x) as u32, (max_y - min_y) as u32),
-                    RefreshMode::FastA2,
+                let seg_dirty = Rect::new(
+                    min_x,
+                    min_y,
+                    (max_x - min_x) as u32,
+                    (max_y - min_y) as u32,
                 );
+                self.active_stroke_bounds = Some(match self.active_stroke_bounds {
+                    Some(existing) => existing.union(seg_dirty),
+                    None => seg_dirty,
+                });
+                self.canvas.mark_dirty(seg_dirty, RefreshMode::FastA2);
                 if in_notes || in_reader {
                     self.active_stroke_buf.push(StrokePoint {
                         x: rel_x,
@@ -598,12 +627,32 @@ impl EidolonApp {
                     });
                 }
                 self.last_pen_pos = Some((x, y));
-                if let Some(r) = self.canvas.flush(display)? {
-                    self.last_refresh = Some(r);
+                // Coalesce live A2 ink flushes (~40ms cadence) so Sunxi never drops
+                // overlapping tiny partial updates during fast finger/stylus strokes.
+                if self.last_ink_flush.elapsed() >= Duration::from_millis(40) {
+                    if let Some(r) = self.canvas.flush(display)? {
+                        self.last_refresh = Some(r);
+                        self.last_ink_flush = Instant::now();
+                    }
                 }
             }
             TouchPhase::Up => {
                 self.last_pen_pos = None;
+                // Polish the completed stroke's exact bounding box with non-flashing
+                // 16-level PartialGray so any segment skipped by Sunxi's A2 pipeline
+                // fills in solidly and surrounding fine grid lines stay crisp.
+                if let Some(bounds) = self.active_stroke_bounds.take() {
+                    let polished = Rect::new(
+                        bounds.x - 8,
+                        bounds.y - 8,
+                        bounds.w + 16,
+                        bounds.h + 16,
+                    );
+                    self.canvas.mark_dirty(polished, RefreshMode::PartialGray);
+                    if let Some(r) = self.canvas.flush(display)? {
+                        self.last_refresh = Some(r);
+                    }
+                }
                 if in_notes && !self.active_stroke_buf.is_empty() {
                     if let Some(nb_id) = self.active_notebook().map(|n| n.id) {
                         let pts = std::mem::take(&mut self.active_stroke_buf);
@@ -620,7 +669,7 @@ impl EidolonApp {
                         });
                         // Partially refresh only the 40px status strip (zero flash on graph paper).
                         let footer_r = crate::render::draw_notes_footer(self);
-                        self.canvas.mark_dirty(footer_r, RefreshMode::FastDu);
+                        self.canvas.mark_dirty(footer_r, RefreshMode::PartialGray);
                         if let Some(r) = self.canvas.flush(display)? {
                             self.last_refresh = Some(r);
                         }
@@ -683,7 +732,7 @@ impl EidolonApp {
             Action::SwitchScreen(s) => {
                 self.screen = s;
                 self.overlay = Overlay::None;
-                self.force_redraw(RefreshMode::FastDu);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::ToggleQuickDrawer => {
                 self.overlay = if self.overlay == Overlay::QuickDrawer {
@@ -691,25 +740,25 @@ impl EidolonApp {
                 } else {
                     Overlay::QuickDrawer
                 };
-                self.force_redraw(RefreshMode::FastDu);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::CloseOverlay => {
                 if self.overlay != Overlay::None {
                     self.overlay = Overlay::None;
-                    self.force_redraw(RefreshMode::FastDu);
+                    self.force_redraw(RefreshMode::PartialGray);
                 }
             }
             Action::SelectShelf(shelf) => {
                 self.filter.shelf = Some(shelf);
                 self.page = 0;
                 self.reload_books(db)?;
-                self.force_redraw(RefreshMode::FastDu);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::CycleSort => {
                 self.filter.sort = self.filter.sort.next();
                 self.page = 0;
                 self.reload_books(db)?;
-                self.force_redraw(RefreshMode::FastDu);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::ToggleViewMode => {
                 self.view_mode = match self.view_mode {
@@ -722,27 +771,27 @@ impl EidolonApp {
             }
             Action::OpenSearch => {
                 self.overlay = Overlay::Search;
-                self.force_redraw(RefreshMode::FastDu);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::SearchKey(ch) => {
                 if self.filter.query.len() < 32 {
                     self.filter.query.push(ch);
                     self.page = 0;
                     self.reload_books(db)?;
-                    self.force_redraw(RefreshMode::FastA2);
+                    self.force_redraw(RefreshMode::PartialGray);
                 }
             }
             Action::SearchBackspace => {
                 self.filter.query.pop();
                 self.page = 0;
                 self.reload_books(db)?;
-                self.force_redraw(RefreshMode::FastA2);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::SearchClear => {
                 self.filter.query.clear();
                 self.page = 0;
                 self.reload_books(db)?;
-                self.force_redraw(RefreshMode::FastDu);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::PrevPage => {
                 if self.screen == Screen::Reader {
@@ -810,13 +859,13 @@ impl EidolonApp {
                     } else {
                         Overlay::ReaderHud
                     };
-                    self.force_redraw(RefreshMode::FastDu);
+                    self.force_redraw(RefreshMode::PartialGray);
                 }
             }
             Action::OpenReaderToc => {
                 if self.screen == Screen::Reader {
                     self.overlay = Overlay::ReaderToc;
-                    self.force_redraw(RefreshMode::FastDu);
+                    self.force_redraw(RefreshMode::PartialGray);
                 }
             }
             Action::ToggleBookmark => {
@@ -829,12 +878,12 @@ impl EidolonApp {
                         .unwrap_or_else(|| format!("Page {}", page + 1));
                     let _ = db.toggle_bookmark(session.book_id, page, &label);
                     self.reader_bookmarks = db.list_bookmarks(session.book_id).unwrap_or_default();
-                    self.force_redraw(RefreshMode::FastDu);
+                    self.force_redraw(RefreshMode::PartialGray);
                 }
             }
             Action::SetTocBookmarksTab(show_bookmarks) => {
                 self.toc_show_bookmarks = show_bookmarks;
-                self.force_redraw(RefreshMode::FastDu);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::ClearReaderAnnotations => {
                 if let Some(ref session) = self.reader {
@@ -915,35 +964,35 @@ impl EidolonApp {
                     .clamp(0, 100) as u8;
                 sys.set_frontlight(next, self.system_status.frontlight_warmth)?;
                 self.system_status = sys.status();
-                self.force_redraw(RefreshMode::FastA2);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::SetBrightness(val) => {
                 sys.set_frontlight(val.min(100), self.system_status.frontlight_warmth)?;
                 self.system_status = sys.status();
-                self.force_redraw(RefreshMode::FastA2);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::AdjustWarmth(delta) => {
                 let next = (i16::from(self.system_status.frontlight_warmth) + i16::from(delta))
                     .clamp(0, 100) as u8;
                 sys.set_frontlight(self.system_status.frontlight_brightness, next)?;
                 self.system_status = sys.status();
-                self.force_redraw(RefreshMode::FastA2);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::SetWarmth(val) => {
                 sys.set_frontlight(self.system_status.frontlight_brightness, val.min(100))?;
                 self.system_status = sys.status();
-                self.force_redraw(RefreshMode::FastA2);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::ToggleWifi => {
                 let next = !self.system_status.wifi_enabled;
                 sys.set_wifi(next)?;
                 self.system_status = sys.status();
-                self.force_redraw(RefreshMode::FastDu);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::CycleAutoSleep => {
                 self.settings.cycle_auto_sleep();
                 self.save_settings();
-                self.force_redraw(RefreshMode::FastDu);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::FullRefresh => {
                 self.overlay = Overlay::None;
@@ -973,12 +1022,12 @@ impl EidolonApp {
                     );
                 }
                 let telemetry = render::render_bench_telemetry(self);
-                self.canvas.mark_dirty(telemetry, RefreshMode::FastA2);
+                self.canvas.mark_dirty(telemetry, RefreshMode::PartialGray);
                 self.canvas.flush(display)?;
             }
             Action::ClearSketch => {
                 self.sketch_strokes.clear();
-                self.force_redraw(RefreshMode::FastDu);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::NotesSelectNotebook(idx) => {
                 if idx < self.notebooks.len() {
@@ -986,7 +1035,7 @@ impl EidolonApp {
                     self.active_note_page = 0;
                     self.overlay = Overlay::None;
                     self.reload_active_note_strokes()?;
-                    self.force_redraw(RefreshMode::FastDu);
+                    self.force_redraw(RefreshMode::PartialGray);
                 }
             }
             Action::NotesNewNotebook => {
@@ -999,7 +1048,7 @@ impl EidolonApp {
                 self.overlay = Overlay::None;
                 self.reload_active_note_strokes()?;
                 self.notes_status = format!("Created {title}");
-                self.force_redraw(RefreshMode::FastDu);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::OpenNotebookPicker => {
                 if self.screen == Screen::Notes {
@@ -1008,13 +1057,13 @@ impl EidolonApp {
                     } else {
                         Overlay::NotebookPicker
                     };
-                    self.force_redraw(RefreshMode::FastDu);
+                    self.force_redraw(RefreshMode::PartialGray);
                 }
             }
             Action::NotesSelectTool(tool) => {
                 self.active_pen_tool = tool;
                 self.notes_status = format!("Tool: {}", tool.label());
-                self.force_redraw(RefreshMode::FastA2);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::NotesCycleTemplate => {
                 if let Some(nb) = self.notebooks.get_mut(self.active_notebook_idx) {
@@ -1023,7 +1072,7 @@ impl EidolonApp {
                     let nb_id = nb.id;
                     self.notes_db.set_template(nb_id, next)?;
                     self.notes_status = format!("Template: {}", next.label());
-                    self.force_redraw(RefreshMode::FastDu);
+                    self.force_redraw(RefreshMode::PartialGray);
                 }
             }
             Action::NotesPrevPage => {
@@ -1050,7 +1099,7 @@ impl EidolonApp {
                     self.active_note_page = new_total - 1;
                     self.reload_active_note_strokes()?;
                     self.notes_status = format!("Added Page {new_total:02}");
-                    self.force_redraw(RefreshMode::FastDu);
+                    self.force_redraw(RefreshMode::PartialGray);
                 }
             }
             Action::NotesUndo => {
@@ -1058,7 +1107,7 @@ impl EidolonApp {
                     if self.notes_db.undo_last_stroke(nb_id, self.active_note_page)? {
                         self.reload_active_note_strokes()?;
                         self.notes_status = "Undid last stroke".to_string();
-                        self.force_redraw(RefreshMode::FastDu);
+                        self.force_redraw(RefreshMode::PartialGray);
                     }
                 }
             }
@@ -1081,7 +1130,7 @@ impl EidolonApp {
                         &self.active_note_strokes,
                     )?;
                     self.notes_status = format!("Exported SVG -> {}", out.display());
-                    self.force_redraw(RefreshMode::FastDu);
+                    self.force_redraw(RefreshMode::PartialGray);
                 }
             }
             Action::AddonsBrowseProvider(idx) => {
@@ -1138,7 +1187,7 @@ impl EidolonApp {
             Action::AddonsBackToProviders => {
                 self.active_catalog_title = None;
                 self.catalog_items.clear();
-                self.force_redraw(RefreshMode::FastDu);
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::AddonsDownloadItem(idx) => {
                 if let Some(item) = self.catalog_items.get(idx).cloned() {
@@ -1161,7 +1210,7 @@ impl EidolonApp {
                     } else {
                         self.addons_status = format!("No direct download URL for '{}'", item.title);
                     }
-                    self.force_redraw(RefreshMode::FastDu);
+                    self.force_redraw(RefreshMode::PartialGray);
                 }
             }
         }

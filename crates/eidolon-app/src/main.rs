@@ -135,7 +135,12 @@ fn run_kobo(args: &[String]) -> Result<()> {
             let _ = app.render_and_flush(&mut display);
         }
 
-        if let Some(ev) = input.poll_event(Duration::from_millis(200))? {
+        let poll_wait = if app.is_drawing_active() {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_millis(200)
+        };
+        if let Some(ev) = input.poll_event(poll_wait)? {
             last_activity = Instant::now();
             if app.handle_event(ev, &db, &mut display, &mut sys)? == AppSignal::ExitToNickel {
                 eprintln!("[eidolon] ExitToNickel requested, shutting down cleanly.");
@@ -143,6 +148,10 @@ fn run_kobo(args: &[String]) -> Result<()> {
             }
             app.render_and_flush(&mut display)?;
         } else {
+            // Flush any coalesced tail ink if finger/stylus paused mid-stroke.
+            if app.is_drawing_active() {
+                app.render_and_flush(&mut display)?;
+            }
             // Battery hygiene: auto-disable idle Wi-Fi after 5 minutes when not browsing Catalogs.
             if app.system_status.wifi_enabled
                 && app.screen != Screen::Addons

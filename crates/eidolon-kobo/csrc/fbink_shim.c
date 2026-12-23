@@ -22,13 +22,20 @@ typedef struct {
     char device_name[32];
 } EidolonFbInfo;
 
+static uint8_t g_last_mode_code = 255;
+
 static FBInkConfig make_cfg(uint8_t mode_code) {
     FBInkConfig cfg = { 0 };
     cfg.is_quiet = true;
     cfg.ignore_alpha = true;
     cfg.no_refresh = false;
 
-    /* 0 = FastA2, 1 = FastDu, 2 = PartialGray (GL16), 3 = FullClear (GC16 flash) */
+    /*
+     * 0 = FastA2      (WFM_A2, non-flashing, strictly 1-bit B&W live ink)
+     * 1 = FastDu      (WFM_DU, non-flashing, 1-bit B&W benchmark / monochrome)
+     * 2 = PartialGray (WFM_GC16, non-flashing, 16-level ANY-to-ANY grayscale)
+     * 3 = FullClear   (WFM_GC16, flashing + no_merge, full anti-ghosting clear)
+     */
     switch (mode_code) {
         case 0:
             cfg.wfm_mode = WFM_A2;
@@ -39,13 +46,14 @@ static FBInkConfig make_cfg(uint8_t mode_code) {
             cfg.is_flashing = false;
             break;
         case 2:
-            cfg.wfm_mode = WFM_GL16;
+            cfg.wfm_mode = WFM_GC16;
             cfg.is_flashing = false;
             break;
         case 3:
         default:
             cfg.wfm_mode = WFM_GC16;
             cfg.is_flashing = true;
+            cfg.no_merge = true;
             break;
     }
     return cfg;
@@ -101,11 +109,23 @@ int eidolon_fbink_blit_gray8(
     int16_t y_off,
     uint8_t mode_code
 ) {
+    /*
+     * On Allwinner Sunxi (Kobo Sage), switching out of 1-bit A2/DU into 16-level
+     * GC16 without fencing can let an in-flight A2 update race with or clobber
+     * the grayscale update. Wait for the prior fast update to finish first.
+     */
+    if ((g_last_mode_code == 0 || g_last_mode_code == 1) && mode_code >= 2) {
+        fbink_wait_for_complete(fbfd, LAST_MARKER);
+    }
+
     FBInkConfig cfg = make_cfg(mode_code);
     int rv = fbink_print_raw_data(fbfd, pixels, width, height, len, x_off, y_off, &cfg);
-    if (rv >= 0 && mode_code == 3) {
-        /* Fence full-clearing flashes so subsequent fast updates do not race. */
-        fbink_wait_for_complete(fbfd, LAST_MARKER);
+    if (rv >= 0) {
+        g_last_mode_code = mode_code;
+        if (mode_code == 3) {
+            /* Fence full-clearing flashes so subsequent updates do not race. */
+            fbink_wait_for_complete(fbfd, LAST_MARKER);
+        }
     }
     return rv;
 }

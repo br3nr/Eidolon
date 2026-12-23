@@ -277,3 +277,47 @@ fn reader_opens_epub_turns_pages_with_cache_and_handles_manga_options() {
     app.render_and_flush(&mut display).unwrap();
     assert_eq!(app.screen, Screen::Reader);
 }
+
+#[test]
+fn tab_navigation_uses_grayscale_and_live_ink_polishes_on_pen_up() {
+    let (mut app, db, mut display, mut sys) = setup();
+    // Flush the initial boot FullClear frame first.
+    app.render_and_flush(&mut display).unwrap();
+
+    // Switching tabs must use PartialGray (16-level grayscale), never 1-bit DU/A2,
+    // so muted nav items, hairlines, graph paper grids, and covers render completely.
+    app.apply_action(Action::SwitchScreen(Screen::Notes), &db, &mut display, &mut sys)
+        .unwrap();
+    let notes_flush = app.render_and_flush(&mut display).unwrap().unwrap();
+    assert_eq!(notes_flush.mode, RefreshMode::PartialGray);
+
+    // Rapid finger stroke on Notes: coalesces fast moves, then polishes the stroke
+    // bounding box with PartialGray on pen-up so Sunxi never leaves 2mm ink gaps.
+    let before = display.history.len();
+    for (x, y, phase) in [
+        (300, 500, TouchPhase::Down),
+        (340, 510, TouchPhase::Move),
+        (380, 520, TouchPhase::Move),
+        (420, 530, TouchPhase::Move),
+        (460, 540, TouchPhase::Up),
+    ] {
+        app.handle_event(
+            InputEvent::Touch { x, y, phase },
+            &db,
+            &mut display,
+            &mut sys,
+        )
+        .unwrap();
+    }
+    let flushes = &display.history[before..];
+    // Down flushed immediately with FastA2; rapid Moves coalesced; Up polished with PartialGray.
+    assert!(flushes.iter().any(|r| r.mode == RefreshMode::FastA2));
+    assert!(flushes.iter().any(|r| r.mode == RefreshMode::PartialGray));
+    assert!(flushes.len() < 5, "rapid moves should coalesce instead of flooding EPDC");
+
+    // Returning to Library must also use PartialGray so all book covers render fully.
+    app.apply_action(Action::SwitchScreen(Screen::Library), &db, &mut display, &mut sys)
+        .unwrap();
+    let lib_flush = app.render_and_flush(&mut display).unwrap().unwrap();
+    assert_eq!(lib_flush.mode, RefreshMode::PartialGray);
+}
