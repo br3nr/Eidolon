@@ -1,7 +1,9 @@
 use std::env;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
-use std::time::Duration;
+use std::sync::mpsc;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eidolon_hal::{
@@ -47,6 +49,9 @@ fn main() -> Result<()> {
 fn run_kobo(args: &[String]) -> Result<()> {
     use eidolon_kobo::{KoboDisplay, KoboInput, KoboSystem};
 
+    let t_boot = Instant::now();
+    eprintln!("[eidolon] starting native Kobo Sage runtime...");
+
     let data_dir = PathBuf::from("/mnt/onboard/.adds/eidolon");
     let db_path = data_dir.join("library.db");
     let thumb_dir = data_dir.join("thumbs");
@@ -54,21 +59,74 @@ fn run_kobo(args: &[String]) -> Result<()> {
 
     let mut display = KoboDisplay::open()?;
     let info = display.device_info();
+    eprintln!(
+        "[eidolon] display ready in {:.1} ms: {} ({}x{} @ {} DPI, backend={})",
+        t_boot.elapsed().as_secs_f64() * 1000.0,
+        info.model,
+        info.width,
+        info.height,
+        info.dpi,
+        info.backend
+    );
+
     let mut input = KoboInput::discover(info.width, info.height)?;
+    for line in input.probe_summary() {
+        eprintln!("[eidolon] input: {line}");
+    }
     let mut sys = KoboSystem::new();
 
     let db = LibraryDb::open(&db_path)?;
-    let _stats = scan_directory(&books_root, &thumb_dir, &db)?;
     if args.iter().any(|a| a == "--demo") {
         db.seed_demo_books()?;
     }
 
+    // Paint the UI IMMEDIATELY from cached SQLite records before scanning onboard storage.
     let mut app = EidolonApp::new(info, sys.status(), input.probe_summary(), &db)?;
-    app.render_and_flush(&mut display)?;
+    app.scanning = true;
+    if let Some(report) = app.render_and_flush(&mut display)? {
+        eprintln!(
+            "[eidolon] first frame flushed in {:.1} ms (blit {:.1} ms, mode={})",
+            t_boot.elapsed().as_secs_f64() * 1000.0,
+            report.duration.as_secs_f64() * 1000.0,
+            report.mode.label()
+        );
+    }
+
+    // Run incremental book & thumbnail scan on a background thread so UI stays interactive.
+    let (scan_tx, scan_rx) = mpsc::channel();
+    {
+        let db_path_bg = db_path.clone();
+        let thumb_dir_bg = thumb_dir.clone();
+        let books_root_bg = books_root.clone();
+        std::thread::spawn(move || {
+            let t_scan = Instant::now();
+            let res = LibraryDb::open(&db_path_bg)
+                .and_then(|bg_db| scan_directory(&books_root_bg, &thumb_dir_bg, &bg_db));
+            match &res {
+                Ok(stats) => eprintln!(
+                    "[eidolon] background scan finished in {:.2} s: indexed={}, skipped={}, failed={}",
+                    t_scan.elapsed().as_secs_f64(),
+                    stats.indexed,
+                    stats.skipped_unchanged,
+                    stats.failed
+                ),
+                Err(err) => eprintln!("[eidolon] background scan error: {err:#}"),
+            }
+            let _ = scan_tx.send(res.is_ok());
+        });
+    }
 
     loop {
-        if let Some(ev) = input.poll_event(Duration::from_millis(250))? {
+        if let Ok(_ok) = scan_rx.try_recv() {
+            app.scanning = false;
+            let _ = app.reload_books(&db);
+            app.force_redraw(RefreshMode::PartialGray);
+            let _ = app.render_and_flush(&mut display);
+        }
+
+        if let Some(ev) = input.poll_event(Duration::from_millis(120))? {
             if app.handle_event(ev, &db, &mut display, &mut sys)? == AppSignal::ExitToNickel {
+                eprintln!("[eidolon] ExitToNickel requested, shutting down cleanly.");
                 break;
             }
             app.render_and_flush(&mut display)?;

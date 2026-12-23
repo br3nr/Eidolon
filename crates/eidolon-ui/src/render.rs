@@ -59,7 +59,11 @@ fn draw_status_bar(app: &mut EidolonApp) {
         TextAlign::Left,
     );
 
-    let count_badge = format!("{} items", app.books.len());
+    let count_badge = if app.scanning {
+        format!("{} items  •  Scanning...", app.books.len())
+    } else {
+        format!("{} items", app.books.len())
+    };
     app.atlas.draw_text(
         &mut app.canvas,
         &count_badge,

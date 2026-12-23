@@ -19,6 +19,7 @@ export COPYFILE_DISABLE=1
 mkdir -p "${KOBO_MOUNT}/.adds/eidolon" "${KOBO_MOUNT}/.adds/nm"
 cp "${BIN}" "${KOBO_MOUNT}/.adds/eidolon/eidolon"
 cp kobo/eidolon/launch.sh "${KOBO_MOUNT}/.adds/eidolon/launch.sh"
+cp kobo/eidolon/nickel.sh "${KOBO_MOUNT}/.adds/eidolon/nickel.sh"
 cp kobo/nm/eidolon "${KOBO_MOUNT}/.adds/nm/eidolon"
 
 # Strip any stray macOS AppleDouble files in our deployed directories

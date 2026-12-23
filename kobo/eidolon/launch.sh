@@ -1,33 +1,46 @@
 #!/bin/sh
-# Safe NickelMenu launcher for Eidolon on Kobo Sage (N778).
-# Stops nickel cleanly so Eidolon owns the full EPDC/RAM/input stack,
-# and ALWAYS restores nickel on exit or crash via trap.
+# Safe NickelMenu launcher for Eidolon on Kobo Sage (N778 / Allwinner B300 Sunxi).
+# Modeled after Plato/KOReader's proven Kobo launch & Nickel restore sequence.
 
 EIDOLON_DIR="/mnt/onboard/.adds/eidolon"
 LOG_FILE="${EIDOLON_DIR}/eidolon.log"
 
 mkdir -p "${EIDOLON_DIR}"
 
-restore_nickel() {
-    echo "[eidolon] restoring nickel at $(date)" >> "${LOG_FILE}"
-    # Re-launch Kobo's stock rcS UI startup if nickel is not running
-    if ! pgrep -x nickel >/dev/null 2>&1; then
-        /etc/init.d/rcS >/dev/null 2>&1 &
-    fi
-}
+# Preserve Nickel environment variables before stopping nickel
+NICKEL_PID="$(pidof -s nickel 2>/dev/null)"
+if [ -n "${NICKEL_PID}" ] && [ -r "/proc/${NICKEL_PID}/environ" ]; then
+    # shellcheck disable=SC2046
+    export $(tr '\0' '\n' < "/proc/${NICKEL_PID}/environ" | grep -E '^(PLATFORM|PRODUCT|INTERFACE|WIFI_MODULE|DBUS_SESSION_BUS_ADDRESS|NICKEL_HOME|LANG)=')
+fi
 
-trap restore_nickel EXIT INT TERM
+# Enforce Portrait upright rotation on Sunxi (b300-ntx / Kobo Sage)
+export FBINK_FORCE_ROTA=0
 
 echo "[eidolon] launching at $(date)" > "${LOG_FILE}"
+echo "[eidolon] PLATFORM=${PLATFORM:-unknown} PRODUCT=${PRODUCT:-unknown}" >> "${LOG_FILE}"
 
-# Pause/stop Kobo stock UI processes so they do not fight over /dev/fb0 or evdev
-killall -TERM nickel hindenburg sickel fickel 2>/dev/null || true
-sleep 1
-killall -KILL nickel hindenburg sickel fickel 2>/dev/null || true
+sync
+killall -TERM nickel hindenburg sickel fickel adobehost foxitpdf iink fmon 2>/dev/null || true
 
-# Run Eidolon natively
-chmod +x "${EIDOLON_DIR}/eidolon" 2>/dev/null || true
-"${EIDOLON_DIR}/eidolon" >> "${LOG_FILE}" 2>&1
+# Wait up to 4 seconds for nickel to exit cleanly
+kill_timeout=0
+while pidof nickel >/dev/null 2>&1; do
+    if [ "${kill_timeout}" -ge 16 ]; then
+        killall -KILL nickel hindenburg sickel fickel 2>/dev/null || true
+        break
+    fi
+    usleep 250000 2>/dev/null || sleep 1
+    kill_timeout=$((kill_timeout + 1))
+done
+
+rm -f /tmp/nickel-hardware-status /run/kobo/udev/fifo
+
+cd "${EIDOLON_DIR}" || exit 1
+LIBC_FATAL_STDERR_=1 "${EIDOLON_DIR}/eidolon" >> "${LOG_FILE}" 2>&1
 RC=$?
-echo "[eidolon] exited with status ${RC}" >> "${LOG_FILE}"
+echo "[eidolon] exited with status ${RC} at $(date)" >> "${LOG_FILE}"
+
+# Restore Kobo stock UI cleanly
+"${EIDOLON_DIR}/nickel.sh" >> "${LOG_FILE}" 2>&1 &
 exit 0

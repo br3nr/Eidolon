@@ -64,9 +64,16 @@ int eidolon_fbink_open(EidolonFbInfo* out_info) {
         return rv;
     }
 
-    if (out_info != NULL) {
-        FBInkState st = { 0 };
+    FBInkState st = { 0 };
+    fbink_get_state(&cfg, &st);
+    if (st.is_sunxi) {
+        /* Lock Portrait (UR) on Kobo Sage Sunxi so gyro drift cannot scramble layout. */
+        int r_rota = fbink_sunxi_ntx_enforce_rota(fbfd, FORCE_ROTA_UR, &cfg);
+        (void) r_rota;
         fbink_get_state(&cfg, &st);
+    }
+
+    if (out_info != NULL) {
         memset(out_info, 0, sizeof(*out_info));
         out_info->view_width = st.view_width;
         out_info->view_height = st.view_height;
