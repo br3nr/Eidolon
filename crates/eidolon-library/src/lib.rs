@@ -5,6 +5,8 @@ pub mod db;
 pub mod scanner;
 pub mod thumb;
 
-pub use db::{BookFormat, BookRecord, LibraryDb, LibraryFilter, ShelfKind, SortOrder};
+pub use db::{
+    BookFormat, BookRecord, BookmarkRecord, LibraryDb, LibraryFilter, ShelfKind, SortOrder,
+};
 pub use scanner::{scan_directory, ScanStats};
 pub use thumb::{load_thumbnail, RawThumbnail, THUMB_HEIGHT, THUMB_WIDTH};

@@ -142,13 +142,28 @@ fn run_kobo(args: &[String]) -> Result<()> {
                 break;
             }
             app.render_and_flush(&mut display)?;
-        } else if app.settings.auto_sleep_mins > 0
-            && app.screen != Screen::Sleep
-            && last_activity.elapsed() >= Duration::from_secs(u64::from(app.settings.auto_sleep_mins) * 60)
-        {
-            eprintln!("[eidolon] auto-sleep triggered after {} min idle", app.settings.auto_sleep_mins);
-            let _ = app.enter_sleep(&mut display, &mut sys);
-            last_activity = Instant::now();
+        } else {
+            // Battery hygiene: auto-disable idle Wi-Fi after 5 minutes when not browsing Catalogs.
+            if app.system_status.wifi_enabled
+                && app.screen != Screen::Addons
+                && last_activity.elapsed() >= Duration::from_secs(5 * 60)
+            {
+                eprintln!("[eidolon] Wi-Fi auto-sleep triggered after 5 min idle");
+                let _ = sys.set_wifi(false);
+                app.system_status = sys.status();
+            }
+            if app.settings.auto_sleep_mins > 0
+                && app.screen != Screen::Sleep
+                && last_activity.elapsed()
+                    >= Duration::from_secs(u64::from(app.settings.auto_sleep_mins) * 60)
+            {
+                eprintln!(
+                    "[eidolon] auto-sleep triggered after {} min idle",
+                    app.settings.auto_sleep_mins
+                );
+                let _ = app.enter_sleep(&mut display, &mut sys);
+                last_activity = Instant::now();
+            }
         }
     }
 
@@ -292,13 +307,36 @@ fn run_sim_snapshots(out_dir: PathBuf, lib_dir: Option<PathBuf>) -> Result<()> {
     app.render_and_flush(&mut display)?;
     display.save_png(&out_dir.join("09_reader_epub.png"))?;
 
-    // 10. EPUB Reader with Lyra HUD overlay
+    // 10. EPUB Reader with Paper & Ink HUD overlay + Bookmark + inline stylus margin note
     app.apply_action(Action::NextPage, &db, &mut display, &mut sys)?;
+    app.apply_action(Action::ToggleBookmark, &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    // Draw a subtle inline stylus margin bracket right on the book page
+    for (x, y, phase) in [
+        (68, 310, TouchPhase::Down),
+        (56, 360, TouchPhase::Move),
+        (56, 470, TouchPhase::Move),
+        (68, 520, TouchPhase::Up),
+    ] {
+        app.handle_event(
+            InputEvent::Stylus(StylusEvent {
+                x,
+                y,
+                pressure: 2100,
+                side_button: false,
+                eraser: false,
+                phase,
+            }),
+            &db,
+            &mut display,
+            &mut sys,
+        )?;
+    }
     app.apply_action(Action::ToggleReaderHud, &db, &mut display, &mut sys)?;
     app.render_and_flush(&mut display)?;
     display.save_png(&out_dir.join("10_reader_hud.png"))?;
 
-    // 11. Reader TOC Drawer
+    // 11. Reader Contents & Bookmarks Drawer
     app.apply_action(Action::OpenReaderToc, &db, &mut display, &mut sys)?;
     app.render_and_flush(&mut display)?;
     display.save_png(&out_dir.join("11_reader_toc.png"))?;

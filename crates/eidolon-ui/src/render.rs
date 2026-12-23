@@ -51,6 +51,7 @@ pub fn render_app(app: &mut EidolonApp, mode: RefreshMode) {
         Overlay::Search => draw_search_sheet(app),
         Overlay::ReaderHud => draw_reader_hud(app),
         Overlay::ReaderToc => draw_reader_toc(app),
+        Overlay::NotebookPicker => draw_notebook_picker(app),
     }
 
     app.canvas.mark_full_dirty(mode);
@@ -988,11 +989,6 @@ fn draw_notes_studio(app: &mut EidolonApp) {
         .active_notebook()
         .map(|n| n.title.clone())
         .unwrap_or_else(|| "Daily Notes".to_string());
-    let next_nb = if app.notebooks.is_empty() {
-        0
-    } else {
-        (app.active_notebook_idx + 1) % app.notebooks.len()
-    };
     let title_r = Rect::new(MARGIN_X + 68, bar_y, 260, bar_h);
     app.atlas.draw_text_ellipsis_ex(
         &mut app.canvas,
@@ -1007,7 +1003,7 @@ fn draw_notes_studio(app: &mut EidolonApp) {
     );
     app.hits.push(HitTarget {
         rect: title_r,
-        action: Action::NotesSelectNotebook(next_nb),
+        action: Action::OpenNotebookPicker,
     });
 
     // Subtle page & notebook controls
@@ -1661,6 +1657,30 @@ fn draw_reader_screen(app: &mut EidolonApp) {
         app.canvas.blit_gray8(0, 0, w, h, &page.pixels);
     }
 
+    // Replay persisted inline stylus margin annotations directly on top of the page.
+    let full_page = Rect::new(0, 0, w, h);
+    for stroke in &app.reader_page_annotations {
+        render_stroke(&mut app.canvas, full_page, stroke);
+    }
+
+    // Subtle paper-ribbon bookmark marker in top-right corner when bookmarked.
+    if app.is_current_page_bookmarked() && app.overlay == Overlay::None {
+        let rx = w as i32 - 96;
+        let rw = 26i32;
+        let rh = 48i32;
+        app.canvas.fill_rect(Rect::new(rx, 0, rw as u32, rh as u32), theme::INK);
+        // Crisp V-notch at ribbon base
+        for dy in 0..12 {
+            let inset = 12 - dy;
+            let nx = rx + inset;
+            let nw = (rw - inset * 2).max(0) as u32;
+            if nw > 0 {
+                app.canvas
+                    .fill_rect(Rect::new(nx, rh - 1 - dy, nw, 1), theme::PAPER);
+            }
+        }
+    }
+
     let is_manga_rtl = app
         .reader
         .as_ref()
@@ -1724,11 +1744,16 @@ fn draw_reader_hud(app: &mut EidolonApp) {
         23.0,
         Action::CloseReader,
     );
+    let is_bookmarked = app.is_current_page_bookmarked();
+    let flash_r = Rect::new(w - 36 - 118, 24, 118, 60);
+    let toc_r = Rect::new(flash_r.x - 12 - 144, 24, 144, 60);
+    let bm_r = Rect::new(toc_r.x - 12 - 144, 24, 144, 60);
+
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(w - 36 - 134, 24, 134, 60),
+        flash_r,
         "Flash",
         ButtonStyle::Hairline,
         22.0,
@@ -1738,15 +1763,29 @@ fn draw_reader_hud(app: &mut EidolonApp) {
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(w - 36 - 134 - 14 - 148, 24, 148, 60),
+        toc_r,
         "Contents",
         ButtonStyle::Ink,
         22.0,
         Action::OpenReaderToc,
     );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        bm_r,
+        if is_bookmarked { "Saved" } else { "Bookmark" },
+        if is_bookmarked {
+            ButtonStyle::Tinted
+        } else {
+            ButtonStyle::Hairline
+        },
+        22.0,
+        Action::ToggleBookmark,
+    );
 
     let title_x = 228;
-    let title_max = (w - 36 - 134 - 14 - 148 - 24 - title_x).max(200);
+    let title_max = (bm_r.x - 20 - title_x).max(160);
     app.atlas.draw_text_ellipsis_ex(
         &mut app.canvas,
         &title,
@@ -1789,16 +1828,30 @@ fn draw_reader_hud(app: &mut EidolonApp) {
         theme::INK,
         TextAlign::Left,
     );
+    let has_ink = !app.reader_page_annotations.is_empty();
+    let hide_r = Rect::new(w - MARGIN_X - 110, bot_r.y + 18, 110, 44);
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(w - MARGIN_X - 128, bot_r.y + 18, 128, 44),
+        hide_r,
         "Hide",
         ButtonStyle::Quiet,
         22.0,
         Action::CloseOverlay,
     );
+    if has_ink {
+        ui::button(
+            &mut app.canvas,
+            &mut app.atlas,
+            &mut app.hits,
+            Rect::new(hide_r.x - 14 - 146, bot_r.y + 18, 146, 44),
+            "Clear Ink",
+            ButtonStyle::Hairline,
+            21.0,
+            Action::ClearReaderAnnotations,
+        );
+    }
 
     let nav_y = bot_r.y + 80;
     let btn_w = 112u32;
@@ -1995,6 +2048,8 @@ fn draw_reader_toc(app: &mut EidolonApp) {
     let h = app.canvas.height() as i32;
     let toc = session.toc();
     let cur_page = session.current_page;
+    let show_bm = app.toc_show_bookmarks;
+    let bookmarks = app.reader_bookmarks.clone();
 
     let drawer = Rect::new(40, 40, 860, (h - 80) as u32);
     ui::paper_sheet(&mut app.canvas, drawer);
@@ -2021,28 +2076,201 @@ fn draw_reader_toc(app: &mut EidolonApp) {
         22.0,
         Action::CloseOverlay,
     );
+
+    // Quiet stationery tab markers: Chapters | Bookmarks
+    let tab_y = drawer.y + 100;
+    ui::marker_item(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(drawer.x + pad, tab_y, 160, 44),
+        "Chapters",
+        !show_bm,
+        22.0,
+        Action::SetTocBookmarksTab(false),
+    );
+    let bm_tab_label = if bookmarks.is_empty() {
+        "Bookmarks".to_string()
+    } else {
+        format!("Bookmarks ({})", bookmarks.len())
+    };
+    ui::marker_item(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(drawer.x + pad + 180, tab_y, 220, 44),
+        &bm_tab_label,
+        show_bm,
+        22.0,
+        Action::SetTocBookmarksTab(true),
+    );
     ui::rule(
         &mut app.canvas,
         drawer.x + pad,
-        drawer.y + 106,
+        tab_y + 54,
         drawer.w - (pad * 2) as u32,
     );
 
-    let active_idx = toc.iter().rposition(|e| cur_page >= e.start_page);
-    let mut y = drawer.y + 124;
-    for (idx, entry) in toc.iter().take(16).enumerate() {
-        let row = Rect::new(drawer.x + pad, y, drawer.w - (pad * 2) as u32, 86);
-        let active = active_idx == Some(idx);
+    let mut y = tab_y + 72;
+    if show_bm {
+        if bookmarks.is_empty() {
+            app.atlas.draw_text_ex(
+                &mut app.canvas,
+                "No bookmarks yet — tap Bookmark in the reader bar to save a page.",
+                drawer.x + pad,
+                y + 24,
+                SERIF,
+                FontWeight::Italic,
+                24.0,
+                theme::SLATE,
+                TextAlign::Left,
+            );
+        } else {
+            for bm in bookmarks.iter().take(15) {
+                let row = Rect::new(drawer.x + pad, y, drawer.w - (pad * 2) as u32, 86);
+                let active = cur_page == bm.page as usize;
+                if active {
+                    app.canvas
+                        .fill_rect(Rect::new(row.x, row.y + 36, 6, 6), theme::INK);
+                }
+                let title = if bm.label.is_empty() {
+                    format!("Page {}", bm.page + 1)
+                } else {
+                    bm.label.clone()
+                };
+                app.atlas.draw_text_ellipsis_ex(
+                    &mut app.canvas,
+                    &title,
+                    row.x + 22,
+                    row.y + 24,
+                    row.w as i32 - 140,
+                    SERIF,
+                    if active {
+                        FontWeight::Bold
+                    } else {
+                        FontWeight::Regular
+                    },
+                    27.0,
+                    theme::INK,
+                );
+                let pg = format!("p. {}", bm.page + 1);
+                app.atlas.draw_text_ex(
+                    &mut app.canvas,
+                    &pg,
+                    row.right(),
+                    row.y + 28,
+                    NUM,
+                    FontWeight::Regular,
+                    21.0,
+                    theme::SLATE,
+                    TextAlign::Right,
+                );
+                ui::rule(&mut app.canvas, row.x, row.bottom() - 1, row.w);
+                app.hits.push(HitTarget {
+                    rect: row,
+                    action: Action::JumpToPage(bm.page as usize),
+                });
+                y += 88;
+            }
+        }
+    } else {
+        let active_idx = toc.iter().rposition(|e| cur_page >= e.start_page);
+        for (idx, entry) in toc.iter().take(15).enumerate() {
+            let row = Rect::new(drawer.x + pad, y, drawer.w - (pad * 2) as u32, 86);
+            let active = active_idx == Some(idx);
+            if active {
+                app.canvas
+                    .fill_rect(Rect::new(row.x, row.y + 36, 6, 6), theme::INK);
+            }
+            app.atlas.draw_text_ellipsis_ex(
+                &mut app.canvas,
+                &entry.title,
+                row.x + 22,
+                row.y + 24,
+                row.w as i32 - 140,
+                SERIF,
+                if active {
+                    FontWeight::Bold
+                } else {
+                    FontWeight::Regular
+                },
+                28.0,
+                theme::INK,
+            );
+            let pg = format!("{}", entry.start_page + 1);
+            app.atlas.draw_text_ex(
+                &mut app.canvas,
+                &pg,
+                row.right(),
+                row.y + 28,
+                NUM,
+                FontWeight::Regular,
+                21.0,
+                theme::SLATE,
+                TextAlign::Right,
+            );
+            ui::rule(&mut app.canvas, row.x, row.bottom() - 1, row.w);
+            app.hits.push(HitTarget {
+                rect: row,
+                action: Action::JumpToPage(entry.start_page),
+            });
+            y += 88;
+        }
+    }
+}
+
+/// Quiet vellum sheet for switching notebooks or starting a new one in Notes Studio.
+fn draw_notebook_picker(app: &mut EidolonApp) {
+    let w = app.canvas.width() as i32;
+    let notebooks = app.notebooks.clone();
+    let visible = notebooks.len().min(8);
+    let sheet_h = (250 + visible * 88).min(1100) as u32;
+    let sheet = Rect::new(180, 260, (w - 360) as u32, sheet_h);
+    ui::paper_sheet(&mut app.canvas, sheet);
+
+    let pad = 44;
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "Notebooks",
+        sheet.x + pad,
+        sheet.y + 34,
+        SERIF,
+        FontWeight::Bold,
+        36.0,
+        theme::INK,
+        TextAlign::Left,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(sheet.right() - pad - 128, sheet.y + 28, 128, 52),
+        "Close",
+        ButtonStyle::Hairline,
+        22.0,
+        Action::CloseOverlay,
+    );
+    ui::rule(
+        &mut app.canvas,
+        sheet.x + pad,
+        sheet.y + 102,
+        sheet.w - (pad * 2) as u32,
+    );
+
+    let mut y = sheet.y + 118;
+    for (idx, nb) in notebooks.iter().take(8).enumerate() {
+        let row = Rect::new(sheet.x + pad, y, sheet.w - (pad * 2) as u32, 82);
+        let active = idx == app.active_notebook_idx;
         if active {
             app.canvas
-                .fill_rect(Rect::new(row.x, row.y + 36, 6, 6), theme::INK);
+                .fill_rect(Rect::new(row.x, row.y + 34, 6, 6), theme::INK);
         }
         app.atlas.draw_text_ellipsis_ex(
             &mut app.canvas,
-            &entry.title,
+            &nb.title,
             row.x + 22,
-            row.y + 24,
-            row.w as i32 - 140,
+            row.y + 22,
+            row.w as i32 - 260,
             SERIF,
             if active {
                 FontWeight::Bold
@@ -2052,23 +2280,34 @@ fn draw_reader_toc(app: &mut EidolonApp) {
             28.0,
             theme::INK,
         );
-        let pg = format!("{}", entry.start_page + 1);
+        let meta = format!("{}  ·  {} p.", nb.template.label(), nb.page_count);
         app.atlas.draw_text_ex(
             &mut app.canvas,
-            &pg,
+            &meta,
             row.right(),
-            row.y + 28,
+            row.y + 26,
             NUM,
             FontWeight::Regular,
-            21.0,
+            20.0,
             theme::SLATE,
             TextAlign::Right,
         );
         ui::rule(&mut app.canvas, row.x, row.bottom() - 1, row.w);
         app.hits.push(HitTarget {
             rect: row,
-            action: Action::JumpToPage(entry.start_page),
+            action: Action::NotesSelectNotebook(idx),
         });
-        y += 88;
+        y += 86;
     }
+
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(sheet.x + pad, sheet.bottom() - 96, 260, 58),
+        "+ New Notebook",
+        ButtonStyle::Ink,
+        23.0,
+        Action::NotesNewNotebook,
+    );
 }

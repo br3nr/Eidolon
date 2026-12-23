@@ -119,6 +119,15 @@ pub struct BookRecord {
     pub thumb_path: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkRecord {
+    pub id: i64,
+    pub book_id: i64,
+    pub page: u32,
+    pub label: String,
+    pub created_at: i64,
+}
+
 pub struct LibraryDb {
     conn: Connection,
 }
@@ -163,7 +172,16 @@ impl LibraryDb {
              );
              CREATE INDEX IF NOT EXISTS idx_books_last_opened ON books(last_opened DESC);
              CREATE INDEX IF NOT EXISTS idx_books_shelf ON books(shelf);
-             CREATE INDEX IF NOT EXISTS idx_books_title ON books(title COLLATE NOCASE);",
+             CREATE INDEX IF NOT EXISTS idx_books_title ON books(title COLLATE NOCASE);
+             CREATE TABLE IF NOT EXISTS bookmarks (
+                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                 book_id    INTEGER NOT NULL,
+                 page       INTEGER NOT NULL,
+                 label      TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL DEFAULT 0,
+                 UNIQUE(book_id, page)
+             );
+             CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_id, page ASC);",
         )?;
         Ok(())
     }
@@ -234,6 +252,56 @@ impl LibraryDb {
             params![now, current_page, total_pages, progress, book_id],
         )?;
         Ok(())
+    }
+
+    pub fn is_bookmarked(&self, book_id: i64, page: u32) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM bookmarks WHERE book_id = ?1 AND page = ?2",
+            params![book_id, page],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Toggle a bookmark for `(book_id, page)`. Returns `true` if now bookmarked, `false` if removed.
+    pub fn toggle_bookmark(&self, book_id: i64, page: u32, label: &str) -> Result<bool> {
+        if self.is_bookmarked(book_id, page)? {
+            self.conn.execute(
+                "DELETE FROM bookmarks WHERE book_id = ?1 AND page = ?2",
+                params![book_id, page],
+            )?;
+            Ok(false)
+        } else {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            self.conn.execute(
+                "INSERT OR REPLACE INTO bookmarks (book_id, page, label, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![book_id, page, label, now],
+            )?;
+            Ok(true)
+        }
+    }
+
+    pub fn list_bookmarks(&self, book_id: i64) -> Result<Vec<BookmarkRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, book_id, page, label, created_at FROM bookmarks WHERE book_id = ?1 ORDER BY page ASC",
+        )?;
+        let rows = stmt.query_map(params![book_id], |row| {
+            Ok(BookmarkRecord {
+                id: row.get(0)?,
+                book_id: row.get(1)?,
+                page: row.get(2)?,
+                label: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn count(&self) -> Result<usize> {
@@ -384,5 +452,26 @@ mod tests {
             })
             .unwrap();
         assert_eq!(search.len(), 2);
+    }
+
+    #[test]
+    fn bookmarks_toggle_and_list() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.seed_demo_books().unwrap();
+        let books = db.list(&LibraryFilter::default()).unwrap();
+        let book_id = books[0].id;
+
+        assert!(!db.is_bookmarked(book_id, 12).unwrap());
+        assert!(db.toggle_bookmark(book_id, 12, "Chapter I").unwrap());
+        assert!(db.is_bookmarked(book_id, 12).unwrap());
+        assert!(db.toggle_bookmark(book_id, 4, "Prologue").unwrap());
+
+        let list = db.list_bookmarks(book_id).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].page, 4);
+        assert_eq!(list[1].page, 12);
+
+        assert!(!db.toggle_bookmark(book_id, 12, "Chapter I").unwrap());
+        assert_eq!(db.list_bookmarks(book_id).unwrap().len(), 1);
     }
 }

@@ -142,10 +142,16 @@ fn view_mode_toggle_switches_grid_and_list() {
 #[test]
 fn sleep_screen_enters_and_wakes_cleanly() {
     let (mut app, db, mut display, mut sys) = setup();
+    // Enable Wi-Fi first to confirm sleep automatically powers down the radio.
+    app.apply_action(Action::ToggleWifi, &db, &mut display, &mut sys)
+        .unwrap();
+    assert!(app.system_status.wifi_enabled);
+
     app.apply_action(Action::Sleep, &db, &mut display, &mut sys)
         .unwrap();
     assert_eq!(app.screen, Screen::Sleep);
     assert_eq!(sys.sleep_requests, 1);
+    assert!(!app.system_status.wifi_enabled);
 
     // Pressing power button wakes back to Library
     app.handle_event(
@@ -156,6 +162,77 @@ fn sleep_screen_enters_and_wakes_cleanly() {
     )
     .unwrap();
     assert_eq!(app.screen, Screen::Library);
+}
+
+#[test]
+fn reader_bookmarks_and_inline_stylus_margin_annotations_persist() {
+    let (mut app, db, mut display, mut sys) = setup();
+    app.apply_action(Action::StartReading(0), &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::JumpToPage(1), &db, &mut display, &mut sys)
+        .unwrap();
+    app.render_and_flush(&mut display).unwrap();
+
+    // Toggle bookmark on page 1
+    assert!(!app.is_current_page_bookmarked());
+    app.apply_action(Action::ToggleBookmark, &db, &mut display, &mut sys)
+        .unwrap();
+    assert!(app.is_current_page_bookmarked());
+    assert_eq!(app.reader_bookmarks.len(), 1);
+
+    // Draw inline stylus margin stroke directly on the reader page
+    for (x, y, phase) in [
+        (64, 300, TouchPhase::Down),
+        (64, 420, TouchPhase::Move),
+        (72, 460, TouchPhase::Up),
+    ] {
+        app.handle_event(
+            InputEvent::Stylus(StylusEvent {
+                x,
+                y,
+                pressure: 2200,
+                side_button: false,
+                eraser: false,
+                phase,
+            }),
+            &db,
+            &mut display,
+            &mut sys,
+        )
+        .unwrap();
+    }
+    assert_eq!(app.reader_page_annotations.len(), 1);
+
+    // Turn away and jump back — annotation and bookmark must reload from SQLite
+    app.apply_action(Action::JumpToPage(0), &db, &mut display, &mut sys)
+        .unwrap();
+    assert!(app.reader_page_annotations.is_empty());
+    app.apply_action(Action::JumpToPage(1), &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.reader_page_annotations.len(), 1);
+    assert!(app.is_current_page_bookmarked());
+
+    // Clear ink removes annotations on this page
+    app.apply_action(Action::ClearReaderAnnotations, &db, &mut display, &mut sys)
+        .unwrap();
+    assert!(app.reader_page_annotations.is_empty());
+}
+
+#[test]
+fn notes_notebook_picker_creates_and_switches_notebooks() {
+    let (mut app, db, mut display, mut sys) = setup();
+    app.apply_action(Action::SwitchScreen(Screen::Notes), &db, &mut display, &mut sys)
+        .unwrap();
+    let initial = app.notebooks.len();
+    app.apply_action(Action::OpenNotebookPicker, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.overlay, Overlay::NotebookPicker);
+    app.render_and_flush(&mut display).unwrap();
+
+    app.apply_action(Action::NotesNewNotebook, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.notebooks.len(), initial + 1);
+    assert_eq!(app.overlay, Overlay::None);
 }
 
 #[test]

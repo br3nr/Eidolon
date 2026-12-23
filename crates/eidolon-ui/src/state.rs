@@ -11,7 +11,8 @@ use eidolon_hal::{
     SystemStatus, TouchPhase,
 };
 use eidolon_library::{
-    load_thumbnail, BookRecord, LibraryDb, LibraryFilter, RawThumbnail, ShelfKind, SortOrder,
+    load_thumbnail, BookRecord, BookmarkRecord, LibraryDb, LibraryFilter, RawThumbnail, ShelfKind,
+    SortOrder,
 };
 use eidolon_notes::{export_page_svg, Notebook, NotesDb, PageTemplate, PenTool, StrokePoint, VectorStroke};
 use eidolon_reader::{BookSession, MangaOptions, PageRender, ReaderKind, ReaderPrefs};
@@ -58,6 +59,7 @@ pub enum Overlay {
     Search,
     ReaderHud,
     ReaderToc,
+    NotebookPicker,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +81,9 @@ pub enum Action {
     CloseReader,
     ToggleReaderHud,
     OpenReaderToc,
+    ToggleBookmark,
+    SetTocBookmarksTab(bool),
+    ClearReaderAnnotations,
     JumpToPage(usize),
     ReaderJumpDelta(i32),
     ReaderFontDelta(i8),
@@ -101,6 +106,7 @@ pub enum Action {
     ClearSketch,
     NotesSelectNotebook(usize),
     NotesNewNotebook,
+    OpenNotebookPicker,
     NotesSelectTool(PenTool),
     NotesCycleTemplate,
     NotesPrevPage,
@@ -156,6 +162,9 @@ pub struct EidolonApp {
     sleep_return_screen: Screen,
     pub reader: Option<BookSession>,
     pub reader_page: Option<PageRender>,
+    pub reader_bookmarks: Vec<BookmarkRecord>,
+    pub toc_show_bookmarks: bool,
+    pub reader_page_annotations: Vec<VectorStroke>,
     pub reader_prefs: ReaderPrefs,
     pub manga_opts: MangaOptions,
     pub turns_since_flash: u32,
@@ -227,6 +236,9 @@ impl EidolonApp {
             sleep_return_screen: Screen::Library,
             reader: None,
             reader_page: None,
+            reader_bookmarks: Vec::new(),
+            toc_show_bookmarks: false,
+            reader_page_annotations: Vec::new(),
             reader_prefs: ReaderPrefs::default(),
             manga_opts: MangaOptions::default(),
             turns_since_flash: 0,
@@ -345,6 +357,11 @@ impl EidolonApp {
         if self.screen != Screen::Sleep {
             self.sleep_return_screen = self.screen;
         }
+        // Automatically power down Wi-Fi radio when resting to preserve battery.
+        if self.system_status.wifi_enabled {
+            let _ = sys.set_wifi(false);
+            self.system_status = sys.status();
+        }
         self.overlay = Overlay::None;
         self.screen = Screen::Sleep;
         self.force_redraw(RefreshMode::FullClear);
@@ -448,8 +465,9 @@ impl EidolonApp {
                     st.phase, st.x, st.y, st.pressure
                 );
                 if self.overlay == Overlay::None
-                    && matches!(self.screen, Screen::Bench | Screen::Notes)
-                    && self.sketch_rect.contains(st.x, st.y)
+                    && ((matches!(self.screen, Screen::Bench | Screen::Notes)
+                        && self.sketch_rect.contains(st.x, st.y))
+                        || (self.screen == Screen::Reader && self.reader.is_some()))
                 {
                     self.handle_sketch_point(st.x, st.y, st.phase, st.pressure, st.eraser, display)?;
                     return Ok(AppSignal::Continue);
@@ -495,15 +513,23 @@ impl EidolonApp {
         display: &mut dyn Display,
     ) -> Result<()> {
         let in_notes = self.screen == Screen::Notes;
+        let in_reader = self.screen == Screen::Reader;
         let tool = if eraser {
             PenTool::Eraser
         } else if in_notes {
             self.active_pen_tool
+        } else if in_reader {
+            PenTool::FinePen
         } else {
             PenTool::MediumPen
         };
-        let rel_x = (x - self.sketch_rect.x).clamp(0, i32::from(i16::MAX)) as i16;
-        let rel_y = (y - self.sketch_rect.y).clamp(0, i32::from(i16::MAX)) as i16;
+        let (origin_x, origin_y) = if in_reader {
+            (0, 0)
+        } else {
+            (self.sketch_rect.x, self.sketch_rect.y)
+        };
+        let rel_x = (x - origin_x).clamp(0, i32::from(i16::MAX)) as i16;
+        let rel_y = (y - origin_y).clamp(0, i32::from(i16::MAX)) as i16;
 
         match phase {
             TouchPhase::Down => {
@@ -519,7 +545,7 @@ impl EidolonApp {
                     ((radius + 2) * 2) as u32,
                 );
                 self.canvas.mark_dirty(dirty, RefreshMode::FastA2);
-                if in_notes {
+                if in_notes || in_reader {
                     self.active_stroke_buf.clear();
                     self.active_stroke_tool = tool;
                     self.active_stroke_buf.push(StrokePoint {
@@ -555,7 +581,7 @@ impl EidolonApp {
                     Rect::new(min_x, min_y, (max_x - min_x) as u32, (max_y - min_y) as u32),
                     RefreshMode::FastA2,
                 );
-                if in_notes {
+                if in_notes || in_reader {
                     self.active_stroke_buf.push(StrokePoint {
                         x: rel_x,
                         y: rel_y,
@@ -598,6 +624,21 @@ impl EidolonApp {
                         if let Some(r) = self.canvas.flush(display)? {
                             self.last_refresh = Some(r);
                         }
+                    }
+                } else if in_reader && !self.active_stroke_buf.is_empty() {
+                    if let Some(ref session) = self.reader {
+                        let pts = std::mem::take(&mut self.active_stroke_buf);
+                        let id = self.notes_db.save_book_annotation(
+                            session.book_id,
+                            session.current_page as u32,
+                            self.active_stroke_tool,
+                            &pts,
+                        )?;
+                        self.reader_page_annotations.push(VectorStroke {
+                            id,
+                            tool: self.active_stroke_tool,
+                            points: pts,
+                        });
                     }
                 }
             }
@@ -743,6 +784,8 @@ impl EidolonApp {
                     );
                     self.reader_page = Some(rendered);
                     self.reader = Some(session);
+                    self.toc_show_bookmarks = false;
+                    self.reload_reader_extras(db);
                     self.turns_since_flash = 0;
                     self.screen = Screen::Reader;
                     self.overlay = Overlay::None;
@@ -753,6 +796,8 @@ impl EidolonApp {
                 self.persist_reader_progress(db);
                 self.reader = None;
                 self.reader_page = None;
+                self.reader_bookmarks.clear();
+                self.reader_page_annotations.clear();
                 self.overlay = Overlay::None;
                 self.screen = Screen::Library;
                 let _ = self.reload_books(db);
@@ -774,6 +819,32 @@ impl EidolonApp {
                     self.force_redraw(RefreshMode::FastDu);
                 }
             }
+            Action::ToggleBookmark => {
+                if let Some(ref session) = self.reader {
+                    let page = session.current_page as u32;
+                    let label = self
+                        .reader_page
+                        .as_ref()
+                        .map(|p| p.chapter_label.clone())
+                        .unwrap_or_else(|| format!("Page {}", page + 1));
+                    let _ = db.toggle_bookmark(session.book_id, page, &label);
+                    self.reader_bookmarks = db.list_bookmarks(session.book_id).unwrap_or_default();
+                    self.force_redraw(RefreshMode::FastDu);
+                }
+            }
+            Action::SetTocBookmarksTab(show_bookmarks) => {
+                self.toc_show_bookmarks = show_bookmarks;
+                self.force_redraw(RefreshMode::FastDu);
+            }
+            Action::ClearReaderAnnotations => {
+                if let Some(ref session) = self.reader {
+                    let _ = self
+                        .notes_db
+                        .clear_book_annotations(session.book_id, session.current_page as u32);
+                    self.reader_page_annotations.clear();
+                    self.force_redraw(RefreshMode::PartialGray);
+                }
+            }
             Action::JumpToPage(page) => {
                 if let Some(ref mut session) = self.reader {
                     session.go_to_page(page);
@@ -781,6 +852,7 @@ impl EidolonApp {
                     self.reader_page = Some(rendered);
                     self.overlay = Overlay::None;
                     self.persist_reader_progress(db);
+                    self.reload_reader_extras(db);
                     self.force_redraw(RefreshMode::PartialGray);
                 }
             }
@@ -912,6 +984,7 @@ impl EidolonApp {
                 if idx < self.notebooks.len() {
                     self.active_notebook_idx = idx;
                     self.active_note_page = 0;
+                    self.overlay = Overlay::None;
                     self.reload_active_note_strokes()?;
                     self.force_redraw(RefreshMode::FastDu);
                 }
@@ -919,13 +992,24 @@ impl EidolonApp {
             Action::NotesNewNotebook => {
                 let next_num = self.notebooks.len() + 1;
                 let title = format!("Notebook {:02}", next_num);
-                self.notes_db.create_notebook(&title, PageTemplate::DotGrid)?;
+                self.notes_db.create_notebook(&title, PageTemplate::Grid)?;
                 self.notebooks = self.notes_db.list_notebooks()?;
                 self.active_notebook_idx = self.notebooks.len().saturating_sub(1);
                 self.active_note_page = 0;
+                self.overlay = Overlay::None;
                 self.reload_active_note_strokes()?;
                 self.notes_status = format!("Created {title}");
                 self.force_redraw(RefreshMode::FastDu);
+            }
+            Action::OpenNotebookPicker => {
+                if self.screen == Screen::Notes {
+                    self.overlay = if self.overlay == Overlay::NotebookPicker {
+                        Overlay::None
+                    } else {
+                        Overlay::NotebookPicker
+                    };
+                    self.force_redraw(RefreshMode::FastDu);
+                }
             }
             Action::NotesSelectTool(tool) => {
                 self.active_pen_tool = tool;
@@ -1097,6 +1181,7 @@ impl EidolonApp {
         let rendered = session.render_current_page(&mut self.atlas)?;
         self.reader_page = Some(rendered);
         self.persist_reader_progress(db);
+        self.reload_reader_extras(db);
 
         self.turns_since_flash += 1;
         let mode = if self.turns_since_flash >= 6 {
@@ -1119,6 +1204,27 @@ impl EidolonApp {
             }
         }
         Ok(())
+    }
+
+    pub fn is_current_page_bookmarked(&self) -> bool {
+        let Some(ref session) = self.reader else {
+            return false;
+        };
+        let cur = session.current_page as u32;
+        self.reader_bookmarks.iter().any(|b| b.page == cur)
+    }
+
+    fn reload_reader_extras(&mut self, db: &LibraryDb) {
+        if let Some(ref session) = self.reader {
+            self.reader_bookmarks = db.list_bookmarks(session.book_id).unwrap_or_default();
+            self.reader_page_annotations = self
+                .notes_db
+                .load_book_annotations(session.book_id, session.current_page as u32)
+                .unwrap_or_default();
+        } else {
+            self.reader_bookmarks.clear();
+            self.reader_page_annotations.clear();
+        }
     }
 
     fn persist_reader_progress(&self, db: &LibraryDb) {

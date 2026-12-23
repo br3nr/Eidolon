@@ -17,6 +17,11 @@ fi
 # Enforce Portrait upright rotation on Sunxi (b300-ntx / Kobo Sage)
 export FBINK_FORCE_ROTA=0
 
+# Rotate prior session log so crash diagnostics remain inspectable
+if [ -f "${LOG_FILE}" ]; then
+    mv -f "${LOG_FILE}" "${EIDOLON_DIR}/eidolon.prev.log" 2>/dev/null || true
+fi
+
 echo "[eidolon] launching at $(date)" > "${LOG_FILE}"
 echo "[eidolon] PLATFORM=${PLATFORM:-unknown} PRODUCT=${PRODUCT:-unknown}" >> "${LOG_FILE}"
 

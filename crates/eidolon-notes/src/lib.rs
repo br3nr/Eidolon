@@ -181,7 +181,15 @@ impl NotesDb {
                  tool        INTEGER NOT NULL,
                  points_blob BLOB NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_strokes_nb_page ON strokes(notebook_id, page_idx);",
+             CREATE INDEX IF NOT EXISTS idx_strokes_nb_page ON strokes(notebook_id, page_idx);
+             CREATE TABLE IF NOT EXISTS book_annotations (
+                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                 book_id     INTEGER NOT NULL,
+                 page_idx    INTEGER NOT NULL,
+                 tool        INTEGER NOT NULL,
+                 points_blob BLOB NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_book_ann_page ON book_annotations(book_id, page_idx);",
         )?;
         Ok(())
     }
@@ -305,6 +313,53 @@ impl NotesDb {
         self.conn.execute(
             "DELETE FROM strokes WHERE notebook_id = ?1 AND page_idx = ?2",
             params![notebook_id, page_idx],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_book_annotations(&self, book_id: i64, page_idx: u32) -> Result<Vec<VectorStroke>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, tool, points_blob FROM book_annotations WHERE book_id = ?1 AND page_idx = ?2 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![book_id, page_idx], |row| {
+            let id: i64 = row.get(0)?;
+            let tool_u8: u8 = row.get::<_, i64>(1)? as u8;
+            let blob: Vec<u8> = row.get(2)?;
+            Ok(VectorStroke {
+                id,
+                tool: PenTool::from_u8(tool_u8),
+                points: decode_points(&blob),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_book_annotation(
+        &self,
+        book_id: i64,
+        page_idx: u32,
+        tool: PenTool,
+        points: &[StrokePoint],
+    ) -> Result<i64> {
+        if points.is_empty() {
+            return Ok(0);
+        }
+        let blob = encode_points(points);
+        self.conn.execute(
+            "INSERT INTO book_annotations (book_id, page_idx, tool, points_blob) VALUES (?1, ?2, ?3, ?4)",
+            params![book_id, page_idx, i64::from(tool.as_u8()), blob],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn clear_book_annotations(&self, book_id: i64, page_idx: u32) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM book_annotations WHERE book_id = ?1 AND page_idx = ?2",
+            params![book_id, page_idx],
         )?;
         Ok(())
     }
@@ -520,5 +575,22 @@ mod tests {
 
         assert!(db.undo_last_stroke(nb_id, 0).unwrap());
         assert!(db.load_strokes(nb_id, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn book_annotations_persist_and_clear() {
+        let db = NotesDb::open_in_memory().unwrap();
+        let pts = vec![
+            StrokePoint { x: 100, y: 200, pressure: 2100 },
+            StrokePoint { x: 240, y: 210, pressure: 2300 },
+        ];
+        db.save_book_annotation(42, 3, PenTool::FinePen, &pts).unwrap();
+        let loaded = db.load_book_annotations(42, 3).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].points, pts);
+        assert!(db.load_book_annotations(42, 4).unwrap().is_empty());
+
+        db.clear_book_annotations(42, 3).unwrap();
+        assert!(db.load_book_annotations(42, 3).unwrap().is_empty());
     }
 }
