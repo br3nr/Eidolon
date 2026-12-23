@@ -240,8 +240,34 @@ fn run_sim_snapshots(out_dir: PathBuf, lib_dir: Option<PathBuf>) -> Result<()> {
     app.render_and_flush(&mut display)?;
     display.save_png(&out_dir.join("08_addons_preview.png"))?;
 
+    // 9. EPUB Reader (Page 1, distraction-free)
+    app.apply_action(Action::SwitchScreen(Screen::Library), &db, &mut display, &mut sys)?;
+    app.apply_action(Action::StartReading(0), &db, &mut display, &mut sys)?;
+    app.apply_action(Action::JumpToPage(0), &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("09_reader_epub.png"))?;
+
+    // 10. EPUB Reader with Lyra HUD overlay
+    app.apply_action(Action::NextPage, &db, &mut display, &mut sys)?;
+    app.apply_action(Action::ToggleReaderHud, &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("10_reader_hud.png"))?;
+
+    // 11. Reader TOC Drawer
+    app.apply_action(Action::OpenReaderToc, &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("11_reader_toc.png"))?;
+
+    // 12. KCC Manga Reader + Manga HUD
+    app.apply_action(Action::CloseReader, &db, &mut display, &mut sys)?;
+    app.apply_action(Action::StartReading(1), &db, &mut display, &mut sys)?;
+    app.apply_action(Action::JumpToPage(0), &db, &mut display, &mut sys)?;
+    app.apply_action(Action::ToggleReaderHud, &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("12_reader_manga_kcc.png"))?;
+
     println!(
-        "Generated 8 snapshots in {} ({} total display flushes recorded).",
+        "Generated 12 snapshots in {} ({} total display flushes recorded).",
         out_dir.display(),
         display.history.len()
     );

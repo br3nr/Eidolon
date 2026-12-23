@@ -138,3 +138,46 @@ fn view_mode_toggle_switches_grid_and_list() {
     assert_eq!(app.view_mode, LibraryViewMode::List);
     assert_eq!(app.items_per_page(), 9);
 }
+
+#[test]
+fn reader_opens_epub_turns_pages_with_cache_and_handles_manga_options() {
+    let (mut app, db, mut display, mut sys) = setup();
+
+    // Open EPUB (index 0: The Way of Kings)
+    app.apply_action(Action::StartReading(0), &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.screen, Screen::Reader);
+    app.render_and_flush(&mut display).unwrap();
+
+    // Jump to page 0 then turn forward via physical PageNext
+    app.apply_action(Action::JumpToPage(0), &db, &mut display, &mut sys)
+        .unwrap();
+    app.handle_event(
+        InputEvent::ButtonDown(Button::PageNext),
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    assert_eq!(app.reader.as_ref().unwrap().current_page, 1);
+    assert!(app.reader_page.as_ref().unwrap().cache_hit);
+
+    // Open HUD & TOC, then close reader back to Library
+    app.apply_action(Action::ToggleReaderHud, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.overlay, Overlay::ReaderHud);
+    app.apply_action(Action::OpenReaderToc, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.overlay, Overlay::ReaderToc);
+    app.apply_action(Action::CloseReader, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.screen, Screen::Library);
+
+    // Open CBZ Manga (index 1: Vagabond Vol. 01) and toggle KCC options
+    app.apply_action(Action::StartReading(1), &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::MangaToggleDither, &db, &mut display, &mut sys)
+        .unwrap();
+    app.render_and_flush(&mut display).unwrap();
+    assert_eq!(app.screen, Screen::Reader);
+}

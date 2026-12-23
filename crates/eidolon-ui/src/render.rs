@@ -7,6 +7,7 @@
 use eidolon_gfx::{color, FontWeight, TextAlign};
 use eidolon_hal::{Rect, RefreshMode};
 use eidolon_library::{BookFormat, BookRecord, ShelfKind};
+use eidolon_reader::ReaderKind;
 
 use crate::components::{
     self as ui,
@@ -30,14 +31,19 @@ pub fn render_app(app: &mut EidolonApp, mode: RefreshMode) {
     app.canvas
         .fill_rect(Rect::new(0, 0, w as u32, h as u32), theme::BACKGROUND);
 
-    draw_status_bar(app);
-    draw_nav_tabs(app);
+    if app.screen == Screen::Reader {
+        draw_reader_screen(app);
+    } else {
+        draw_status_bar(app);
+        draw_nav_tabs(app);
 
-    match app.screen {
-        Screen::Library => draw_library(app),
-        Screen::Notes => draw_notes_preview(app),
-        Screen::Addons => draw_addons_preview(app),
-        Screen::Bench => draw_bench_screen(app),
+        match app.screen {
+            Screen::Library => draw_library(app),
+            Screen::Notes => draw_notes_preview(app),
+            Screen::Addons => draw_addons_preview(app),
+            Screen::Bench => draw_bench_screen(app),
+            Screen::Reader => unreachable!(),
+        }
     }
 
     match app.overlay.clone() {
@@ -45,6 +51,8 @@ pub fn render_app(app: &mut EidolonApp, mode: RefreshMode) {
         Overlay::QuickDrawer => draw_quick_drawer(app),
         Overlay::BookDetail(idx) => draw_book_detail(app, idx),
         Overlay::Search => draw_search_overlay(app),
+        Overlay::ReaderHud => draw_reader_hud(app),
+        Overlay::ReaderToc => draw_reader_toc(app),
     }
 
     app.canvas.mark_full_dirty(mode);
@@ -807,9 +815,19 @@ fn draw_book_detail(app: &mut EidolonApp, idx: usize) {
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
+        Rect::new(modal.x + 44, modal.bottom() - 116, 300, 74),
+        "READ NOW",
+        ButtonVariant::Default,
+        24.0,
+        Action::StartReading(idx),
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
         Rect::new(modal.right() - 256, modal.bottom() - 116, 212, 74),
         "CLOSE",
-        ButtonVariant::Default,
+        ButtonVariant::Outline,
         24.0,
         Action::CloseOverlay,
     );
@@ -1245,5 +1263,417 @@ fn draw_addons_preview(app: &mut EidolonApp) {
             26.0,
             theme::MUTED_FOREGROUND,
         );
+    }
+}
+
+fn draw_reader_screen(app: &mut EidolonApp) {
+    let w = app.canvas.width();
+    let h = app.canvas.height();
+
+    if let Some(ref page) = app.reader_page {
+        app.canvas.blit_gray8(0, 0, w, h, &page.pixels);
+    }
+
+    // Invisible tap zones (only active when no overlay is open, since overlays register hits later).
+    let is_manga_rtl = app
+        .reader
+        .as_ref()
+        .map(|s| s.kind == ReaderKind::Manga && s.manga_options().rtl)
+        .unwrap_or(false);
+
+    let third = w / 3;
+    let left_action = if is_manga_rtl {
+        Action::NextPage
+    } else {
+        Action::PrevPage
+    };
+    let right_action = if is_manga_rtl {
+        Action::PrevPage
+    } else {
+        Action::NextPage
+    };
+
+    app.hits.push(HitTarget {
+        rect: Rect::new(0, 0, third, h),
+        action: left_action,
+    });
+    app.hits.push(HitTarget {
+        rect: Rect::new(third as i32, 0, third, h),
+        action: Action::ToggleReaderHud,
+    });
+    app.hits.push(HitTarget {
+        rect: Rect::new((third * 2) as i32, 0, w - third * 2, h),
+        action: right_action,
+    });
+}
+
+fn draw_reader_hud(app: &mut EidolonApp) {
+    let Some(ref session) = app.reader else {
+        return;
+    };
+    let w = app.canvas.width() as i32;
+    let h = app.canvas.height() as i32;
+    let kind = session.kind;
+    let title = session.title.clone();
+    let chapter = app
+        .reader_page
+        .as_ref()
+        .map(|p| p.chapter_label.clone())
+        .unwrap_or_default();
+    let cur_page = session.current_page;
+    let total_pages = session.total_pages().max(1);
+    let cache_tag = app
+        .reader_page
+        .as_ref()
+        .map(|p| if p.cache_hit { "CACHE:HIT" } else { "CACHE:NEW" })
+        .unwrap_or("CACHE:--");
+
+    // Top Lyra HUD bar
+    let top_r = Rect::new(0, 0, w as u32, 116);
+    app.canvas.fill_rect(top_r, theme::BACKGROUND);
+    ui::separator(&mut app.canvas, 0, top_r.bottom() - 3, w as u32, true);
+
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(28, 24, 200, 66),
+        "< LIBRARY",
+        ButtonVariant::Outline,
+        22.0,
+        Action::CloseReader,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(w - 28 - 148, 24, 148, 66),
+        "FLASH",
+        ButtonVariant::Outline,
+        22.0,
+        Action::FullRefresh,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(w - 28 - 148 - 12 - 136, 24, 136, 66),
+        "TOC",
+        ButtonVariant::Default,
+        22.0,
+        Action::OpenReaderToc,
+    );
+
+    let title_x = 248;
+    let title_max = (w - 28 - 148 - 12 - 136 - 24 - title_x).max(200);
+    app.atlas.draw_text_ellipsis_ex(
+        &mut app.canvas,
+        &title,
+        title_x,
+        24,
+        title_max,
+        BODY_FONT,
+        FontWeight::Bold,
+        29.0,
+        theme::FOREGROUND,
+    );
+    let sub = format!("{chapter}  //  {cache_tag}");
+    app.atlas.draw_text_ellipsis_ex(
+        &mut app.canvas,
+        &sub,
+        title_x,
+        64,
+        title_max,
+        UI_FONT,
+        FontWeight::Regular,
+        19.0,
+        theme::MUTED_FOREGROUND,
+    );
+
+    // Bottom Lyra HUD Sheet
+    let bot_h = 336u32;
+    let bot_r = Rect::new(0, h - bot_h as i32, w as u32, bot_h);
+    app.canvas.fill_rect(bot_r, theme::BACKGROUND);
+    app.canvas
+        .draw_hline(0, bot_r.y, w as u32, 3, theme::BORDER);
+
+    let pct = (((cur_page + 1) as f32 / total_pages as f32) * 100.0).round() as u32;
+    let pg_label = format!(
+        "PAGE {:03} / {:03}  ({}%)  //  {}",
+        cur_page + 1,
+        total_pages,
+        pct,
+        if kind == ReaderKind::Manga {
+            "KCC MANGA ENGINE"
+        } else {
+            "EPUB ENGINE"
+        }
+    );
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        &pg_label,
+        44,
+        bot_r.y + 26,
+        UI_FONT,
+        FontWeight::Bold,
+        23.0,
+        theme::FOREGROUND,
+        TextAlign::Left,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(w - 44 - 160, bot_r.y + 18, 160, 48),
+        "HIDE HUD",
+        ButtonVariant::Outline,
+        20.0,
+        Action::CloseOverlay,
+    );
+
+    // Page navigation row
+    let nav_y = bot_r.y + 84;
+    let btn_w = 136u32;
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(44, nav_y, btn_w, 64),
+        "-10",
+        ButtonVariant::Outline,
+        22.0,
+        Action::ReaderJumpDelta(-10),
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(44 + btn_w as i32 + 12, nav_y, btn_w, 64),
+        "< PREV",
+        ButtonVariant::Outline,
+        22.0,
+        Action::PrevPage,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(w - 44 - btn_w as i32, nav_y, btn_w, 64),
+        "+10",
+        ButtonVariant::Outline,
+        22.0,
+        Action::ReaderJumpDelta(10),
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(w - 44 - (btn_w as i32) * 2 - 12, nav_y, btn_w, 64),
+        "NEXT >",
+        ButtonVariant::Outline,
+        22.0,
+        Action::NextPage,
+    );
+    let track_x = 44 + (btn_w as i32) * 2 + 32;
+    let track_w = (w - 44 - (btn_w as i32) * 2 - 32 - track_x).max(120) as u32;
+    ui::progress(
+        &mut app.canvas,
+        Rect::new(track_x, nav_y + 20, track_w, 24),
+        (cur_page + 1) as f32 / total_pages as f32,
+    );
+
+    ui::separator(&mut app.canvas, 44, nav_y + 84, (w - 88) as u32, false);
+
+    // Format-specific controls row
+    let ctrl_y = nav_y + 106;
+    match kind {
+        ReaderKind::Text => {
+            let font_sz = app.reader_prefs.font_size.round() as i32;
+            let margin = app.reader_prefs.margin_x;
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(44, ctrl_y, 176, 72),
+                "FONT -",
+                ButtonVariant::Outline,
+                23.0,
+                Action::ReaderFontDelta(-4),
+            );
+            ui::badge(
+                &mut app.canvas,
+                &mut app.atlas,
+                Rect::new(232, ctrl_y, 152, 72),
+                &format!("{font_sz}PX"),
+                BadgeVariant::Secondary,
+            );
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(396, ctrl_y, 176, 72),
+                "FONT +",
+                ButtonVariant::Outline,
+                23.0,
+                Action::ReaderFontDelta(4),
+            );
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(600, ctrl_y, 260, 72),
+                &format!("MARGIN: {margin}PX"),
+                ButtonVariant::Outline,
+                22.0,
+                Action::ReaderCycleMargin,
+            );
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(w - 44 - 240, ctrl_y, 240, 72),
+                "QUICK LIGHT",
+                ButtonVariant::Default,
+                22.0,
+                Action::ToggleQuickDrawer,
+            );
+        }
+        ReaderKind::Manga => {
+            let opts = app.manga_opts;
+            let gap = 14;
+            let cw = ((w - 88 - gap * 4) / 5) as u32;
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(44, ctrl_y, cw, 72),
+                if opts.auto_crop { "CROP: ON" } else { "CROP: OFF" },
+                if opts.auto_crop { ButtonVariant::Default } else { ButtonVariant::Outline },
+                20.0,
+                Action::MangaToggleCrop,
+            );
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(44 + (cw as i32 + gap), ctrl_y, cw, 72),
+                if opts.split_spreads { "SPLIT: ON" } else { "SPLIT: OFF" },
+                if opts.split_spreads { ButtonVariant::Default } else { ButtonVariant::Outline },
+                20.0,
+                Action::MangaToggleSplit,
+            );
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(44 + (cw as i32 + gap) * 2, ctrl_y, cw, 72),
+                if opts.rtl { "DIR: RTL" } else { "DIR: LTR" },
+                ButtonVariant::Outline,
+                20.0,
+                Action::MangaToggleRtl,
+            );
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(44 + (cw as i32 + gap) * 3, ctrl_y, cw, 72),
+                opts.dither.label(),
+                ButtonVariant::Outline,
+                20.0,
+                Action::MangaToggleDither,
+            );
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(44 + (cw as i32 + gap) * 4, ctrl_y, cw, 72),
+                &format!("GAMMA {:.1}", opts.gamma),
+                ButtonVariant::Outline,
+                20.0,
+                Action::MangaGammaDelta(2),
+            );
+        }
+    }
+}
+
+fn draw_reader_toc(app: &mut EidolonApp) {
+    let Some(ref session) = app.reader else {
+        return;
+    };
+    let h = app.canvas.height() as i32;
+    let toc = session.toc();
+    let cur_page = session.current_page;
+
+    let drawer = Rect::new(36, 36, 860, (h - 72) as u32);
+    ui::dialog_frame(&mut app.canvas, drawer);
+
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "TABLE OF CONTENTS",
+        drawer.x + 36,
+        drawer.y + 34,
+        UI_FONT,
+        FontWeight::Bold,
+        28.0,
+        theme::FOREGROUND,
+        TextAlign::Left,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(drawer.right() - 180, drawer.y + 24, 144, 56),
+        "CLOSE",
+        ButtonVariant::Default,
+        22.0,
+        Action::CloseOverlay,
+    );
+    ui::separator(
+        &mut app.canvas,
+        drawer.x + 36,
+        drawer.y + 102,
+        drawer.w - 72,
+        true,
+    );
+
+    let mut y = drawer.y + 124;
+    for entry in toc.iter().take(16) {
+        let row = Rect::new(drawer.x + 36, y, drawer.w - 72, 86);
+        let active = cur_page >= entry.start_page;
+        ui::card(
+            &mut app.canvas,
+            row,
+            if active { theme::MUTED } else { theme::CARD },
+            theme::BORDER,
+            2,
+        );
+        app.atlas.draw_text_ellipsis_ex(
+            &mut app.canvas,
+            &entry.title,
+            row.x + 24,
+            row.y + 26,
+            row.w as i32 - 164,
+            BODY_FONT,
+            FontWeight::Bold,
+            27.0,
+            theme::FOREGROUND,
+        );
+        let pg = format!("P.{:03}", entry.start_page + 1);
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            &pg,
+            row.right() - 24,
+            row.y + 30,
+            UI_FONT,
+            FontWeight::Bold,
+            22.0,
+            theme::MUTED_FOREGROUND,
+            TextAlign::Right,
+        );
+        app.hits.push(HitTarget {
+            rect: row,
+            action: Action::JumpToPage(entry.start_page),
+        });
+        y += 98;
     }
 }

@@ -10,6 +10,7 @@ use eidolon_hal::{
 use eidolon_library::{
     load_thumbnail, BookRecord, LibraryDb, LibraryFilter, RawThumbnail, ShelfKind, SortOrder,
 };
+use eidolon_reader::{BookSession, MangaOptions, PageRender, ReaderKind, ReaderPrefs};
 
 use crate::render;
 
@@ -19,6 +20,7 @@ pub enum Screen {
     Notes,
     Addons,
     Bench,
+    Reader,
 }
 
 impl Screen {
@@ -30,6 +32,7 @@ impl Screen {
             Self::Notes => "Notes",
             Self::Addons => "Addons",
             Self::Bench => "Hardware Bench",
+            Self::Reader => "Reader",
         }
     }
 }
@@ -46,6 +49,8 @@ pub enum Overlay {
     QuickDrawer,
     BookDetail(usize),
     Search,
+    ReaderHud,
+    ReaderToc,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +68,19 @@ pub enum Action {
     PrevPage,
     NextPage,
     OpenBook(usize),
+    StartReading(usize),
+    CloseReader,
+    ToggleReaderHud,
+    OpenReaderToc,
+    JumpToPage(usize),
+    ReaderJumpDelta(i32),
+    ReaderFontDelta(i8),
+    ReaderCycleMargin,
+    MangaToggleCrop,
+    MangaToggleSplit,
+    MangaToggleRtl,
+    MangaToggleDither,
+    MangaGammaDelta(i8),
     AdjustBrightness(i8),
     SetBrightness(u8),
     AdjustWarmth(i8),
@@ -110,6 +128,11 @@ pub struct EidolonApp {
     pub last_refresh: Option<RefreshReport>,
     pub last_event_text: String,
     pub scanning: bool,
+    pub reader: Option<BookSession>,
+    pub reader_page: Option<PageRender>,
+    pub reader_prefs: ReaderPrefs,
+    pub manga_opts: MangaOptions,
+    pub turns_since_flash: u32,
     pub bench_counter: u32,
     pub bench_toggle: bool,
     pub sketch_rect: Rect,
@@ -149,6 +172,11 @@ impl EidolonApp {
             last_refresh: None,
             last_event_text: "Ready — tap UI, press page buttons, or draw with stylus".to_string(),
             scanning: false,
+            reader: None,
+            reader_page: None,
+            reader_prefs: ReaderPrefs::default(),
+            manga_opts: MangaOptions::default(),
+            turns_since_flash: 0,
             bench_counter: 0,
             bench_toggle: false,
             sketch_rect: Rect::new(48, 1280, 1344, 560),
@@ -436,13 +464,17 @@ impl EidolonApp {
                 self.force_redraw(RefreshMode::FastDu);
             }
             Action::PrevPage => {
-                if self.screen == Screen::Library && self.page > 0 {
+                if self.screen == Screen::Reader {
+                    self.step_reader(-1, db)?;
+                } else if self.screen == Screen::Library && self.page > 0 {
                     self.page -= 1;
                     self.force_redraw(RefreshMode::PartialGray);
                 }
             }
             Action::NextPage => {
-                if self.screen == Screen::Library && self.page + 1 < self.total_pages() {
+                if self.screen == Screen::Reader {
+                    self.step_reader(1, db)?;
+                } else if self.screen == Screen::Library && self.page + 1 < self.total_pages() {
                     self.page += 1;
                     self.force_redraw(RefreshMode::PartialGray);
                 }
@@ -452,6 +484,112 @@ impl EidolonApp {
                     self.overlay = Overlay::BookDetail(idx);
                     self.force_redraw(RefreshMode::PartialGray);
                 }
+            }
+            Action::StartReading(idx) => {
+                if let Some(book) = self.books.get(idx).cloned() {
+                    let mut session = BookSession::open(
+                        &book,
+                        self.device_info.width,
+                        self.device_info.height,
+                        self.reader_prefs,
+                        self.manga_opts,
+                        &mut self.atlas,
+                    )?;
+                    let rendered = session.render_current_page(&mut self.atlas)?;
+                    let _ = db.touch_opened(
+                        book.id,
+                        rendered.page as u32,
+                        rendered.total_pages as u32,
+                    );
+                    self.reader_page = Some(rendered);
+                    self.reader = Some(session);
+                    self.turns_since_flash = 0;
+                    self.screen = Screen::Reader;
+                    self.overlay = Overlay::None;
+                    self.force_redraw(RefreshMode::FullClear);
+                }
+            }
+            Action::CloseReader => {
+                self.persist_reader_progress(db);
+                self.reader = None;
+                self.reader_page = None;
+                self.overlay = Overlay::None;
+                self.screen = Screen::Library;
+                let _ = self.reload_books(db);
+                self.force_redraw(RefreshMode::FullClear);
+            }
+            Action::ToggleReaderHud => {
+                if self.screen == Screen::Reader {
+                    self.overlay = if self.overlay == Overlay::ReaderHud {
+                        Overlay::None
+                    } else {
+                        Overlay::ReaderHud
+                    };
+                    self.force_redraw(RefreshMode::FastDu);
+                }
+            }
+            Action::OpenReaderToc => {
+                if self.screen == Screen::Reader {
+                    self.overlay = Overlay::ReaderToc;
+                    self.force_redraw(RefreshMode::FastDu);
+                }
+            }
+            Action::JumpToPage(page) => {
+                if let Some(ref mut session) = self.reader {
+                    session.go_to_page(page);
+                    let rendered = session.render_current_page(&mut self.atlas)?;
+                    self.reader_page = Some(rendered);
+                    self.overlay = Overlay::None;
+                    self.persist_reader_progress(db);
+                    self.force_redraw(RefreshMode::PartialGray);
+                }
+            }
+            Action::ReaderJumpDelta(delta) => {
+                self.step_reader(delta, db)?;
+            }
+            Action::ReaderFontDelta(delta) => {
+                let next = (self.reader_prefs.font_size + f32::from(delta)).clamp(24.0, 56.0);
+                self.reader_prefs.font_size = next;
+                if let Some(ref mut session) = self.reader {
+                    session.update_text_prefs(self.reader_prefs, &mut self.atlas);
+                    self.reader_page = Some(session.render_current_page(&mut self.atlas)?);
+                    self.persist_reader_progress(db);
+                    self.force_redraw(RefreshMode::PartialGray);
+                }
+            }
+            Action::ReaderCycleMargin => {
+                self.reader_prefs.margin_x = match self.reader_prefs.margin_x {
+                    64 => 96,
+                    96 => 136,
+                    _ => 64,
+                };
+                if let Some(ref mut session) = self.reader {
+                    session.update_text_prefs(self.reader_prefs, &mut self.atlas);
+                    self.reader_page = Some(session.render_current_page(&mut self.atlas)?);
+                    self.persist_reader_progress(db);
+                    self.force_redraw(RefreshMode::PartialGray);
+                }
+            }
+            Action::MangaToggleCrop => {
+                self.manga_opts.auto_crop = !self.manga_opts.auto_crop;
+                self.refresh_manga_session(db)?;
+            }
+            Action::MangaToggleSplit => {
+                self.manga_opts.split_spreads = !self.manga_opts.split_spreads;
+                self.refresh_manga_session(db)?;
+            }
+            Action::MangaToggleRtl => {
+                self.manga_opts.rtl = !self.manga_opts.rtl;
+                self.refresh_manga_session(db)?;
+            }
+            Action::MangaToggleDither => {
+                self.manga_opts.dither = self.manga_opts.dither.toggle();
+                self.refresh_manga_session(db)?;
+            }
+            Action::MangaGammaDelta(delta) => {
+                self.manga_opts.gamma =
+                    (self.manga_opts.gamma + (f32::from(delta) * 0.1)).clamp(0.8, 2.4);
+                self.refresh_manga_session(db)?;
             }
             Action::AdjustBrightness(delta) => {
                 let next = (i16::from(self.system_status.frontlight_brightness) + i16::from(delta))
@@ -521,5 +659,52 @@ impl EidolonApp {
             }
         }
         Ok(AppSignal::Continue)
+    }
+
+    fn step_reader(&mut self, delta: i32, db: &LibraryDb) -> Result<()> {
+        let Some(ref mut session) = self.reader else {
+            return Ok(());
+        };
+        let target = (session.current_page as i32 + delta)
+            .clamp(0, session.total_pages().saturating_sub(1) as i32) as usize;
+        if target == session.current_page {
+            return Ok(());
+        }
+        session.go_to_page(target);
+        let rendered = session.render_current_page(&mut self.atlas)?;
+        self.reader_page = Some(rendered);
+        self.persist_reader_progress(db);
+
+        self.turns_since_flash += 1;
+        let mode = if self.turns_since_flash >= 6 {
+            self.turns_since_flash = 0;
+            RefreshMode::FullClear
+        } else {
+            RefreshMode::PartialGray
+        };
+        self.force_redraw(mode);
+        Ok(())
+    }
+
+    fn refresh_manga_session(&mut self, db: &LibraryDb) -> Result<()> {
+        if let Some(ref mut session) = self.reader {
+            if session.kind == ReaderKind::Manga {
+                session.update_manga_options(self.manga_opts)?;
+                self.reader_page = Some(session.render_current_page(&mut self.atlas)?);
+                self.persist_reader_progress(db);
+                self.force_redraw(RefreshMode::PartialGray);
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_reader_progress(&self, db: &LibraryDb) {
+        if let Some(ref session) = self.reader {
+            let _ = db.touch_opened(
+                session.book_id,
+                session.current_page as u32,
+                session.total_pages() as u32,
+            );
+        }
     }
 }
