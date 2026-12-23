@@ -188,6 +188,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "eidolon-reader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eidolon-gfx",
+ "eidolon-hal",
+ "eidolon-library",
+ "image",
+ "quick-xml",
+ "zip",
+]
+
+[[package]]
 name = "eidolon-sim"
 version = "0.1.0"
 dependencies = [

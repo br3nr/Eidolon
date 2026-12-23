@@ -4,6 +4,7 @@ members = [
     "crates/eidolon-hal",
     "crates/eidolon-gfx",
     "crates/eidolon-library",
+    "crates/eidolon-reader",
     "crates/eidolon-ui",
     "crates/eidolon-sim",
     "crates/eidolon-kobo",

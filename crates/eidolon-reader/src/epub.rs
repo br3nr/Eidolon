@@ -1,0 +1,451 @@
+//! Real EPUB archive loader: parses `container.xml`, `.opf` manifest + spine,
+//! extracts chapter titles, and converts XHTML spine documents into clean
+//! structured typography blocks for fast pagination.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use zip::ZipArchive;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextBlock {
+    Heading1(String),
+    Heading2(String),
+    Paragraph(String),
+    BlockQuote(String),
+    Separator,
+}
+
+#[derive(Debug, Clone)]
+pub struct Chapter {
+    pub title: String,
+    pub blocks: Vec<TextBlock>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedTextBook {
+    pub title: String,
+    pub author: String,
+    pub chapters: Vec<Chapter>,
+}
+
+/// Load and parse an `.epub` file into ordered chapters and text blocks.
+pub fn load_epub(path: &Path) -> Result<ParsedTextBook> {
+    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut zip = ZipArchive::new(file)?;
+
+    let container_xml = read_zip_string(&mut zip, "META-INF/container.xml")?;
+    let opf_path = parse_container_opf(&container_xml)
+        .ok_or_else(|| anyhow::anyhow!("EPUB missing rootfile in META-INF/container.xml"))?;
+    let opf_dir = Path::new(&opf_path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+
+    let opf_xml = read_zip_string(&mut zip, &opf_path)?;
+    let opf = parse_opf_full(&opf_xml);
+
+    let mut chapters = Vec::new();
+    for (idx, idref) in opf.spine.iter().enumerate() {
+        let Some(href) = opf.manifest.get(idref) else {
+            continue;
+        };
+        let entry_path = join_zip_path(&opf_dir, href);
+        let Ok(xhtml) = read_zip_string(&mut zip, &entry_path) else {
+            continue;
+        };
+        let (detected_title, blocks) = parse_xhtml_blocks(&xhtml);
+        if blocks.is_empty() {
+            continue;
+        }
+        let title = detected_title.unwrap_or_else(|| format!("Chapter {}", idx + 1));
+        chapters.push(Chapter { title, blocks });
+    }
+
+    if chapters.is_empty() {
+        chapters.push(Chapter {
+            title: "Empty Document".to_string(),
+            blocks: vec![TextBlock::Paragraph(
+                "No readable XHTML spine sections were found in this EPUB.".to_string(),
+            )],
+        });
+    }
+
+    Ok(ParsedTextBook {
+        title: opf.title.unwrap_or_else(|| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Untitled".to_string())
+        }),
+        author: opf.author.unwrap_or_else(|| "Unknown Author".to_string()),
+        chapters,
+    })
+}
+
+/// Load a plain `.txt` or `.md` file into structured chapters/paragraphs.
+pub fn load_plain_text(path: &Path) -> Result<ParsedTextBook> {
+    let content = std::fs::read_to_string(path)?;
+    let title = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Document".to_string());
+    Ok(parse_markdown_like(&title, "Local File", &content))
+}
+
+pub fn parse_markdown_like(title: &str, author: &str, content: &str) -> ParsedTextBook {
+    let mut chapters: Vec<Chapter> = Vec::new();
+    let mut cur_title = title.to_string();
+    let mut cur_blocks: Vec<TextBlock> = Vec::new();
+    let mut para_buf = String::new();
+
+    let flush_para = |buf: &mut String, blocks: &mut Vec<TextBlock>| {
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            blocks.push(TextBlock::Paragraph(trimmed.to_string()));
+        }
+        buf.clear();
+    };
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            flush_para(&mut para_buf, &mut cur_blocks);
+        } else if let Some(h1) = line.strip_prefix("# ") {
+            flush_para(&mut para_buf, &mut cur_blocks);
+            if !cur_blocks.is_empty() {
+                chapters.push(Chapter {
+                    title: cur_title,
+                    blocks: std::mem::take(&mut cur_blocks),
+                });
+            }
+            cur_title = h1.trim().to_string();
+            cur_blocks.push(TextBlock::Heading1(cur_title.clone()));
+        } else if let Some(h2) = line.strip_prefix("## ") {
+            flush_para(&mut para_buf, &mut cur_blocks);
+            cur_blocks.push(TextBlock::Heading2(h2.trim().to_string()));
+        } else if let Some(q) = line.strip_prefix("> ") {
+            flush_para(&mut para_buf, &mut cur_blocks);
+            cur_blocks.push(TextBlock::BlockQuote(q.trim().to_string()));
+        } else if line == "---" || line == "***" {
+            flush_para(&mut para_buf, &mut cur_blocks);
+            cur_blocks.push(TextBlock::Separator);
+        } else {
+            if !para_buf.is_empty() {
+                para_buf.push(' ');
+            }
+            para_buf.push_str(line);
+        }
+    }
+    flush_para(&mut para_buf, &mut cur_blocks);
+    if !cur_blocks.is_empty() || chapters.is_empty() {
+        chapters.push(Chapter {
+            title: cur_title,
+            blocks: cur_blocks,
+        });
+    }
+
+    ParsedTextBook {
+        title: title.to_string(),
+        author: author.to_string(),
+        chapters,
+    }
+}
+
+/// Built-in rich multi-chapter demo book for simulator runs & testing.
+pub fn build_demo_text_book(title: &str, author: &str) -> ParsedTextBook {
+    let text = format!(
+        "# Chapter I: Prelude on E-Ink\n\n\
+         {title} opens across a crisp 300 PPI Carta 1200 surface. Every pixel is rendered directly into an 8-bit grayscale framebuffer by Eidolon's native Rust engine without a single webview, Qt widget, or background telemetry daemon standing in the way.\n\n\
+         > Speed on e-ink is never an accident — it is the discipline of updating only what changed with the fastest waveform the eye will accept.\n\n\
+         When you press the Kobo Sage's physical page-turn button, page N+1 is already rasterized in RAM on a background thread. Turning a page becomes a direct memory copy and a single Allwinner Sunxi EPDC partial update.\n\n\
+         ---\n\n\
+         ## The Geometry of Lyra\n\n\
+         Inspired by shadcn's Lyra style preset, every control in Eidolon uses sharp zero-radius geometry, deliberate architectural borders, and JetBrains Mono chrome paired with Atkinson Hyperlegible reading copy.\n\n\
+         Zero rounded-corner anti-aliasing artifacts. Zero murky mid-gray gradients in navigation bars. Just crisp ink on paper, ready to respond the instant your thumb clicks.\n\n\
+         # Chapter II: Lookahead Architecture\n\n\
+         Stock e-reader frameworks re-layout CSS, garbage-collect scripting runtimes, and redraw entire full-screen layers on every tap. By contrast, Eidolon tracks exact dirty rectangles and routes each interaction to its ideal waveform: A2 for live stylus ink and keyboard presses, DU for menu taps, GL16 for crisp text turns, and GC16 only when clearing accumulated ghosting.\n\n\
+         For manga volumes in CBZ archives, the embedded KCC-style pipeline automatically crops white scanner margins, detects landscape double-page spreads, splits them in right-to-left reading order, applies a fast lookup-table gamma curve for deep black linework, scales cleanly to 1440x1920, and dithers down to the exact 16-level e-ink palette.\n\n\
+         # Chapter III: Owning Your Library\n\n\
+         All metadata, reading positions, cover thumbnails, vector stylus notebooks, and catalog provider subscriptions live in local SQLite databases right on your device. No cloud lock-in, no store banners, and instant cold boot from NickelMenu."
+    );
+    parse_markdown_like(title, author, &text)
+}
+
+fn read_zip_string(zip: &mut ZipArchive<File>, name: &str) -> Result<String> {
+    let mut entry = zip.by_name(name)?;
+    let mut s = String::new();
+    entry.read_to_string(&mut s)?;
+    Ok(s)
+}
+
+fn join_zip_path(dir: &Path, href: &str) -> String {
+    let clean_href = href.split('#').next().unwrap_or(href);
+    let decoded = clean_href.replace("%20", " ");
+    let joined: PathBuf = if dir.as_os_str().is_empty() {
+        PathBuf::from(decoded)
+    } else {
+        dir.join(decoded)
+    };
+    // Normalize simple `..` components inside EPUB relative paths
+    let mut parts: Vec<String> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            _ => {}
+        }
+    }
+    parts.join("/")
+}
+
+fn parse_container_opf(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e))
+                if e.name().as_ref().ends_with(b"rootfile") =>
+            {
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == b"full-path" {
+                        return Some(String::from_utf8_lossy(&attr.value).into_owned());
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    None
+}
+
+struct ParsedOpf {
+    title: Option<String>,
+    author: Option<String>,
+    manifest: HashMap<String, String>,
+    spine: Vec<String>,
+}
+
+fn parse_opf_full(xml: &str) -> ParsedOpf {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut in_title = false;
+    let mut in_creator = false;
+
+    let mut out = ParsedOpf {
+        title: None,
+        author: None,
+        manifest: HashMap::new(),
+        spine: Vec::new(),
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = e.name();
+                let local = local_name(name.as_ref());
+                if local == b"title" {
+                    in_title = true;
+                } else if local == b"creator" {
+                    in_creator = true;
+                } else if local == b"item" {
+                    collect_manifest_item(&e, &mut out.manifest);
+                } else if local == b"itemref" {
+                    collect_spine_ref(&e, &mut out.spine);
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let name = e.name();
+                let local = local_name(name.as_ref());
+                if local == b"item" {
+                    collect_manifest_item(&e, &mut out.manifest);
+                } else if local == b"itemref" {
+                    collect_spine_ref(&e, &mut out.spine);
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if in_title && out.title.is_none() {
+                    let s = t.unescape().unwrap_or_default().trim().to_string();
+                    if !s.is_empty() {
+                        out.title = Some(s);
+                    }
+                } else if in_creator && out.author.is_none() {
+                    let s = t.unescape().unwrap_or_default().trim().to_string();
+                    if !s.is_empty() {
+                        out.author = Some(s);
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = e.name();
+                let local = local_name(name.as_ref());
+                if local == b"title" {
+                    in_title = false;
+                } else if local == b"creator" {
+                    in_creator = false;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+fn collect_manifest_item(
+    e: &quick_xml::events::BytesStart<'_>,
+    manifest: &mut HashMap<String, String>,
+) {
+    let mut id = None;
+    let mut href = None;
+    for attr in e.attributes().flatten() {
+        match attr.key.as_ref() {
+            b"id" => id = Some(String::from_utf8_lossy(&attr.value).into_owned()),
+            b"href" => href = Some(String::from_utf8_lossy(&attr.value).into_owned()),
+            _ => {}
+        }
+    }
+    if let (Some(i), Some(h)) = (id, href) {
+        manifest.insert(i, h);
+    }
+}
+
+fn collect_spine_ref(e: &quick_xml::events::BytesStart<'_>, spine: &mut Vec<String>) {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == b"idref" {
+            spine.push(String::from_utf8_lossy(&attr.value).into_owned());
+        }
+    }
+}
+
+fn local_name(full: &[u8]) -> &[u8] {
+    match full.iter().rposition(|&b| b == b':') {
+        Some(pos) => &full[pos + 1..],
+        None => full,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockMode {
+    Normal,
+    H1,
+    H2,
+    Quote,
+}
+
+fn parse_xhtml_blocks(xhtml: &str) -> (Option<String>, Vec<TextBlock>) {
+    let mut reader = Reader::from_str(xhtml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+
+    let mut skip_depth = 0usize;
+    let mut in_title_tag = false;
+    let mut doc_title: Option<String> = None;
+    let mut mode = BlockMode::Normal;
+    let mut current = String::new();
+    let mut blocks = Vec::new();
+
+    let flush = |cur: &mut String, m: BlockMode, out: &mut Vec<TextBlock>, title: &mut Option<String>| {
+        let collapsed: String = cur.split_whitespace().collect::<Vec<_>>().join(" ");
+        cur.clear();
+        if collapsed.is_empty() {
+            return;
+        }
+        match m {
+            BlockMode::H1 => {
+                if title.is_none() {
+                    *title = Some(collapsed.clone());
+                }
+                out.push(TextBlock::Heading1(collapsed));
+            }
+            BlockMode::H2 => {
+                if title.is_none() {
+                    *title = Some(collapsed.clone());
+                }
+                out.push(TextBlock::Heading2(collapsed));
+            }
+            BlockMode::Quote => out.push(TextBlock::BlockQuote(collapsed)),
+            BlockMode::Normal => out.push(TextBlock::Paragraph(collapsed)),
+        }
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(local_name(e.name().as_ref())).to_ascii_lowercase();
+                match tag.as_str() {
+                    "head" | "style" | "script" | "svg" => skip_depth += 1,
+                    "title" => in_title_tag = true,
+                    "h1" => {
+                        flush(&mut current, mode, &mut blocks, &mut doc_title);
+                        mode = BlockMode::H1;
+                    }
+                    "h2" | "h3" | "h4" => {
+                        flush(&mut current, mode, &mut blocks, &mut doc_title);
+                        mode = BlockMode::H2;
+                    }
+                    "blockquote" => {
+                        flush(&mut current, mode, &mut blocks, &mut doc_title);
+                        mode = BlockMode::Quote;
+                    }
+                    "p" | "div" | "li" | "section" | "article" => {
+                        flush(&mut current, mode, &mut blocks, &mut doc_title);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let tag = String::from_utf8_lossy(local_name(e.name().as_ref())).to_ascii_lowercase();
+                if tag == "hr" {
+                    flush(&mut current, mode, &mut blocks, &mut doc_title);
+                    blocks.push(TextBlock::Separator);
+                } else if tag == "br" {
+                    current.push(' ');
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = String::from_utf8_lossy(local_name(e.name().as_ref())).to_ascii_lowercase();
+                match tag.as_str() {
+                    "head" | "style" | "script" | "svg" => {
+                        skip_depth = skip_depth.saturating_sub(1);
+                    }
+                    "title" => in_title_tag = false,
+                    "h1" | "h2" | "h3" | "h4" | "blockquote" => {
+                        flush(&mut current, mode, &mut blocks, &mut doc_title);
+                        mode = BlockMode::Normal;
+                    }
+                    "p" | "div" | "li" => {
+                        flush(&mut current, mode, &mut blocks, &mut doc_title);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(t)) => {
+                let text = t.unescape().unwrap_or_default();
+                if in_title_tag && doc_title.is_none() {
+                    let s = text.trim();
+                    if !s.is_empty() {
+                        doc_title = Some(s.to_string());
+                    }
+                } else if skip_depth == 0 {
+                    current.push_str(&text);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    flush(&mut current, mode, &mut blocks, &mut doc_title);
+
+    (doc_title, blocks)
+}
