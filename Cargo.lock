@@ -260,6 +260,8 @@ dependencies = [
  "eidolon-notes",
  "eidolon-reader",
  "eidolon-sim",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

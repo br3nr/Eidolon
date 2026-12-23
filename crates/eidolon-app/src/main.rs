@@ -82,6 +82,7 @@ fn run_kobo(args: &[String]) -> Result<()> {
 
     // Paint the UI IMMEDIATELY from cached SQLite records before scanning onboard storage.
     let mut app = EidolonApp::new(info, sys.status(), input.probe_summary(), &db)?;
+    app.attach_settings(data_dir.join("settings.json"));
     let _ = app.attach_notes_storage(
         &data_dir.join("notes.db"),
         books_root.join("EidolonNotes"),
@@ -125,6 +126,7 @@ fn run_kobo(args: &[String]) -> Result<()> {
         });
     }
 
+    let mut last_activity = Instant::now();
     loop {
         if let Ok(_ok) = scan_rx.try_recv() {
             app.scanning = false;
@@ -133,12 +135,20 @@ fn run_kobo(args: &[String]) -> Result<()> {
             let _ = app.render_and_flush(&mut display);
         }
 
-        if let Some(ev) = input.poll_event(Duration::from_millis(120))? {
+        if let Some(ev) = input.poll_event(Duration::from_millis(200))? {
+            last_activity = Instant::now();
             if app.handle_event(ev, &db, &mut display, &mut sys)? == AppSignal::ExitToNickel {
                 eprintln!("[eidolon] ExitToNickel requested, shutting down cleanly.");
                 break;
             }
             app.render_and_flush(&mut display)?;
+        } else if app.settings.auto_sleep_mins > 0
+            && app.screen != Screen::Sleep
+            && last_activity.elapsed() >= Duration::from_secs(u64::from(app.settings.auto_sleep_mins) * 60)
+        {
+            eprintln!("[eidolon] auto-sleep triggered after {} min idle", app.settings.auto_sleep_mins);
+            let _ = app.enter_sleep(&mut display, &mut sys);
+            last_activity = Instant::now();
         }
     }
 
@@ -301,8 +311,13 @@ fn run_sim_snapshots(out_dir: PathBuf, lib_dir: Option<PathBuf>) -> Result<()> {
     app.render_and_flush(&mut display)?;
     display.save_png(&out_dir.join("12_reader_manga_kcc.png"))?;
 
+    // 13. Book-Cover Sleep Screen (Phase 5)
+    app.apply_action(Action::CloseReader, &db, &mut display, &mut sys)?;
+    app.apply_action(Action::Sleep, &db, &mut display, &mut sys)?;
+    display.save_png(&out_dir.join("13_sleep_screen.png"))?;
+
     println!(
-        "Generated 12 snapshots in {} ({} total display flushes recorded).",
+        "Generated 13 snapshots in {} ({} total display flushes recorded).",
         out_dir.display(),
         display.history.len()
     );

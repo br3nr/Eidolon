@@ -136,7 +136,26 @@ fn view_mode_toggle_switches_grid_and_list() {
     app.apply_action(Action::ToggleViewMode, &db, &mut display, &mut sys)
         .unwrap();
     assert_eq!(app.view_mode, LibraryViewMode::List);
-    assert_eq!(app.items_per_page(), 9);
+    assert_eq!(app.items_per_page(), 10);
+}
+
+#[test]
+fn sleep_screen_enters_and_wakes_cleanly() {
+    let (mut app, db, mut display, mut sys) = setup();
+    app.apply_action(Action::Sleep, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.screen, Screen::Sleep);
+    assert_eq!(sys.sleep_requests, 1);
+
+    // Pressing power button wakes back to Library
+    app.handle_event(
+        InputEvent::ButtonDown(Button::Power),
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    assert_eq!(app.screen, Screen::Library);
 }
 
 #[test]

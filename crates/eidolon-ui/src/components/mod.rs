@@ -1,7 +1,7 @@
-//! Composable shadcn **Lyra** UI primitives rendered directly onto `Canvas`.
+//! Quiet, paper-first stationery UI primitives rendered directly onto `Canvas`.
 //!
-//! Every interactive component registers its exact rendered `Rect` into `hits`
-//! so touch/stylus hit-testing can never drift from painted geometry.
+//! Avoids heavy boxed buttons and badge clutter in favor of open whitespace,
+//! 1px graphite hairlines, crisp editorial typography, and restrained ink accents.
 
 pub mod theme;
 
@@ -11,25 +11,18 @@ use eidolon_hal::Rect;
 use crate::state::{Action, HitTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ButtonVariant {
-    /// Solid black fill, white monospace label (primary CTA / active toggle).
-    Default,
-    /// Muted zinc fill (`0xEE`), black border & text.
-    Secondary,
-    /// Pure white fill, sharp 2px black border.
-    Outline,
-    /// Borderless white surface with crisp text.
-    Ghost,
+pub enum ButtonStyle {
+    /// Quiet bare-paper text link; underlined in crisp ink when active.
+    Quiet,
+    /// Whisper-thin 1px graphite frame on white paper.
+    Hairline,
+    /// Restrained solid charcoal fill (reserved for a single primary CTA).
+    Ink,
+    /// Soft paper tint (`0xEE`) with subtle hairline border.
+    Tinted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BadgeVariant {
-    Default,
-    Secondary,
-    Outline,
-}
-
-/// Draw a sharp `0px` Lyra button and register its hit target.
+/// Draw a quiet stationery button and register its exact touch hit target.
 #[allow(clippy::too_many_arguments)]
 pub fn button(
     canvas: &mut Canvas,
@@ -37,34 +30,47 @@ pub fn button(
     hits: &mut Vec<HitTarget>,
     rect: Rect,
     label: &str,
-    variant: ButtonVariant,
+    style: ButtonStyle,
     size_px: f32,
     action: Action,
 ) {
-    let (bg, fg, border) = match variant {
-        ButtonVariant::Default => (theme::PRIMARY, theme::PRIMARY_FOREGROUND, Some(theme::PRIMARY)),
-        ButtonVariant::Secondary => (
-            theme::SECONDARY,
-            theme::SECONDARY_FOREGROUND,
-            Some(theme::BORDER_SUBTLE),
+    let (bg, fg, border, weight) = match style {
+        ButtonStyle::Quiet => (None, theme::INK, None, FontWeight::Regular),
+        ButtonStyle::Hairline => (
+            Some(theme::PAPER),
+            theme::INK,
+            Some(theme::HAIRLINE),
+            FontWeight::Regular,
         ),
-        ButtonVariant::Outline => (theme::BACKGROUND, theme::FOREGROUND, Some(theme::BORDER)),
-        ButtonVariant::Ghost => (theme::BACKGROUND, theme::FOREGROUND, None),
+        ButtonStyle::Ink => (
+            Some(theme::CHARCOAL),
+            theme::PAPER,
+            Some(theme::INK),
+            FontWeight::Bold,
+        ),
+        ButtonStyle::Tinted => (
+            Some(theme::PAPER_TINT),
+            theme::INK,
+            Some(theme::HAIRLINE),
+            FontWeight::Regular,
+        ),
     };
 
-    canvas.fill_rect(rect, bg);
+    if let Some(fill) = bg {
+        canvas.fill_rect(rect, fill);
+    }
     if let Some(bc) = border {
-        canvas.stroke_rect(rect, theme::BORDER_THIN, bc);
+        canvas.stroke_rect(rect, 1, bc);
     }
 
-    let text_y = rect.y + ((rect.h as i32) - (size_px.round() as i32)) / 2 - 1;
+    let text_y = rect.y + ((rect.h as i32) - (size_px.round() as i32)) / 2 - 2;
     atlas.draw_text_ex(
         canvas,
         label,
         rect.x + rect.w as i32 / 2,
         text_y,
-        theme::UI_FONT,
-        FontWeight::Bold,
+        theme::SANS,
+        weight,
         size_px,
         fg,
         TextAlign::Center,
@@ -73,78 +79,129 @@ pub fn button(
     hits.push(HitTarget { rect, action });
 }
 
-/// Draw a sharp `0px` Lyra badge (non-interactive metadata pill).
-pub fn badge(
+/// Quiet editorial navigation/filter word resting directly on paper.
+/// Active state uses crisp black ink + a delicate bottom ink rule.
+#[allow(clippy::too_many_arguments)]
+pub fn nav_item(
     canvas: &mut Canvas,
     atlas: &mut FontAtlas,
+    hits: &mut Vec<HitTarget>,
     rect: Rect,
     label: &str,
-    variant: BadgeVariant,
+    active: bool,
+    size_px: f32,
+    action: Action,
 ) {
-    let (bg, fg, border) = match variant {
-        BadgeVariant::Default => (theme::PRIMARY, theme::PRIMARY_FOREGROUND, Some(theme::PRIMARY)),
-        BadgeVariant::Secondary => (theme::MUTED, theme::FOREGROUND, Some(theme::BORDER_SUBTLE)),
-        BadgeVariant::Outline => (theme::BACKGROUND, theme::FOREGROUND, Some(theme::BORDER)),
+    let fg = if active { theme::INK } else { theme::SLATE };
+    let weight = if active {
+        FontWeight::Bold
+    } else {
+        FontWeight::Regular
     };
-    canvas.fill_rect(rect, bg);
-    if let Some(bc) = border {
-        canvas.stroke_rect(rect, theme::BORDER_THIN, bc);
+    let text_w = atlas.measure_width_ex(label, theme::SANS, weight, size_px);
+    let cx = rect.x + rect.w as i32 / 2;
+    let ty = rect.y + ((rect.h as i32) - (size_px.round() as i32)) / 2 - 2;
+    atlas.draw_text_ex(
+        canvas,
+        label,
+        cx,
+        ty,
+        theme::SANS,
+        weight,
+        size_px,
+        fg,
+        TextAlign::Center,
+    );
+    if active {
+        let line_w = (text_w + 8).max(24) as u32;
+        canvas.fill_rect(
+            Rect::new(cx - (line_w as i32) / 2, rect.bottom() - 4, line_w, 3),
+            theme::INK,
+        );
+    }
+    hits.push(HitTarget { rect, action });
+}
+
+/// Quiet filter/tool word with a small ink marker dot when active.
+#[allow(clippy::too_many_arguments)]
+pub fn marker_item(
+    canvas: &mut Canvas,
+    atlas: &mut FontAtlas,
+    hits: &mut Vec<HitTarget>,
+    rect: Rect,
+    label: &str,
+    active: bool,
+    size_px: f32,
+    action: Action,
+) {
+    let fg = if active { theme::INK } else { theme::SLATE };
+    let weight = if active {
+        FontWeight::Bold
+    } else {
+        FontWeight::Regular
+    };
+    let text_w = atlas.measure_width_ex(label, theme::SANS, weight, size_px);
+    let ty = rect.y + ((rect.h as i32) - (size_px.round() as i32)) / 2 - 2;
+    let start_x = rect.x + (rect.w as i32 - text_w) / 2;
+
+    if active {
+        // Tiny 6×6 stationery ink square dot immediately left of label
+        canvas.fill_rect(
+            Rect::new(start_x - 16, rect.y + rect.h as i32 / 2 - 3, 6, 6),
+            theme::INK,
+        );
     }
     atlas.draw_text_ex(
         canvas,
         label,
-        rect.x + rect.w as i32 / 2,
-        rect.y + ((rect.h as i32) - 20) / 2 - 1,
-        theme::UI_FONT,
-        FontWeight::Bold,
-        19.0,
+        start_x,
+        ty,
+        theme::SANS,
+        weight,
+        size_px,
         fg,
-        TextAlign::Center,
+        TextAlign::Left,
     );
+    hits.push(HitTarget { rect, action });
 }
 
-/// Sharp `0px` Lyra card container.
-pub fn card(canvas: &mut Canvas, rect: Rect, bg: u8, border_color: u8, thickness: u32) {
-    canvas.fill_rect(rect, bg);
-    canvas.stroke_rect(rect, thickness, border_color);
+/// Classic fine-print double-hairline paper sheet (outer 2px ink + 8px inset 1px hairline).
+pub fn paper_sheet(canvas: &mut Canvas, rect: Rect) {
+    canvas.fill_rect(rect, theme::PAPER);
+    canvas.stroke_rect(rect, 2, theme::INK);
+    canvas.stroke_rect(rect.inset(8, 8), 1, theme::HAIRLINE);
 }
 
-/// Sharp `0px` Lyra modal/sheet frame with hard architectural offset shadow.
-pub fn dialog_frame(canvas: &mut Canvas, rect: Rect) {
-    canvas.fill_rect(
-        Rect::new(
-            rect.x + theme::SHADOW_OFFSET,
-            rect.y + theme::SHADOW_OFFSET,
-            rect.w,
-            rect.h,
-        ),
-        theme::FOREGROUND,
-    );
-    canvas.fill_rect(rect, theme::CARD);
-    canvas.stroke_rect(rect, theme::BORDER_STRONG, theme::BORDER);
+/// Subtle 1px horizontal graphite rule.
+pub fn rule(canvas: &mut Canvas, x: i32, y: i32, width: u32) {
+    canvas.draw_hline(x, y, width, 1, theme::HAIRLINE);
 }
 
-/// Sharp `0px` horizontal separator line.
-pub fn separator(canvas: &mut Canvas, x: i32, y: i32, width: u32, strong: bool) {
-    let (thick, c) = if strong {
-        (theme::BORDER_THIN, theme::BORDER)
-    } else {
-        (theme::BORDER_THIN, theme::BORDER_SUBTLE)
-    };
-    canvas.draw_hline(x, y, width, thick, c);
+/// Crisp 2px ink horizontal rule.
+pub fn ink_rule(canvas: &mut Canvas, x: i32, y: i32, width: u32) {
+    canvas.draw_hline(x, y, width, 2, theme::INK);
 }
 
-/// Sharp `0px` Lyra progress bar.
-pub fn progress(canvas: &mut Canvas, rect: Rect, value: f32) {
-    canvas.fill_rect(rect, theme::TRACK_BG);
-    canvas.stroke_rect(rect, 1, theme::BORDER);
-    let fill_w = ((rect.w as f32) * value.clamp(0.0, 1.0)).round() as u32;
-    if fill_w > 0 {
-        canvas.fill_rect(Rect::new(rect.x, rect.y, fill_w, rect.h), theme::PRIMARY);
+/// Subtle dotted editorial leader line.
+pub fn dotted_rule(canvas: &mut Canvas, x: i32, y: i32, width: u32) {
+    let mut px = x;
+    let end = x + width as i32;
+    while px < end {
+        canvas.fill_rect(Rect::new(px, y, 2, 1), theme::GRAPHITE);
+        px += 8;
     }
 }
 
-/// Lyra stepped slider row with `-` / progress track / `+` controls.
+/// Whisper-thin 3px reading progress thread.
+pub fn progress_thread(canvas: &mut Canvas, rect: Rect, value: f32) {
+    canvas.fill_rect(rect, theme::GRID_RULE);
+    let fill_w = ((rect.w as f32) * value.clamp(0.0, 1.0)).round() as u32;
+    if fill_w > 0 {
+        canvas.fill_rect(Rect::new(rect.x, rect.y, fill_w, rect.h), theme::INK);
+    }
+}
+
+/// Quiet stepped slider row with `-` / hairline scale / `+` controls.
 #[allow(clippy::too_many_arguments)]
 pub fn slider_row(
     canvas: &mut Canvas,
@@ -158,30 +215,40 @@ pub fn slider_row(
     dec: Action,
     inc: Action,
 ) {
-    let title = format!("{label}  [{value:3}%]");
     atlas.draw_text_ex(
         canvas,
-        &title,
+        label,
         x,
         y,
-        theme::UI_FONT,
+        theme::SERIF,
         FontWeight::Bold,
-        25.0,
-        theme::FOREGROUND,
+        28.0,
+        theme::INK,
         TextAlign::Left,
     );
+    atlas.draw_text_ex(
+        canvas,
+        &format!("{value}%"),
+        x + width,
+        y + 4,
+        theme::NUM,
+        FontWeight::Regular,
+        22.0,
+        theme::SLATE,
+        TextAlign::Right,
+    );
 
-    let ctrl_y = y + 40;
-    let minus_r = Rect::new(x, ctrl_y, 96, 60);
-    let plus_r = Rect::new(x + width - 96, ctrl_y, 96, 60);
+    let ctrl_y = y + 46;
+    let minus_r = Rect::new(x, ctrl_y, 84, 52);
+    let plus_r = Rect::new(x + width - 84, ctrl_y, 84, 52);
     button(
         canvas,
         atlas,
         hits,
         minus_r,
-        "-10",
-        ButtonVariant::Outline,
-        24.0,
+        "−",
+        ButtonStyle::Hairline,
+        28.0,
         dec,
     );
     button(
@@ -189,14 +256,24 @@ pub fn slider_row(
         atlas,
         hits,
         plus_r,
-        "+10",
-        ButtonVariant::Outline,
-        24.0,
+        "+",
+        ButtonStyle::Hairline,
+        28.0,
         inc,
     );
 
-    let track_x = minus_r.right() + 20;
-    let track_w = (plus_r.x - 20 - track_x).max(100) as u32;
-    let track_r = Rect::new(track_x, ctrl_y + 17, track_w, 26);
-    progress(canvas, track_r, f32::from(value) / 100.0);
+    let track_x = minus_r.right() + 24;
+    let track_w = (plus_r.x - 24 - track_x).max(100) as u32;
+    // Clean graduated ruler track with 10% ticks
+    let cy = ctrl_y + 26;
+    canvas.draw_hline(track_x, cy, track_w, 2, theme::GRID_RULE);
+    for step in 0..=10 {
+        let tx = track_x + (track_w as i32 * step) / 10;
+        let tick_h = if step % 5 == 0 { 14 } else { 8 };
+        canvas.draw_vline(tx, cy - tick_h / 2, tick_h as u32, 1, theme::GRAPHITE);
+    }
+    let fill_w = ((track_w as f32) * (f32::from(value.min(100)) / 100.0)).round() as u32;
+    canvas.draw_hline(track_x, cy - 1, fill_w, 4, theme::INK);
+    let knob_x = track_x + fill_w as i32;
+    canvas.fill_rect(Rect::new(knob_x - 5, cy - 11, 10, 22), theme::INK);
 }

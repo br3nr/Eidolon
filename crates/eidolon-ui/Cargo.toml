@@ -12,6 +12,8 @@ eidolon-hal = { path = "../eidolon-hal" }
 eidolon-library = { path = "../eidolon-library" }
 eidolon-notes = { path = "../eidolon-notes" }
 eidolon-reader = { path = "../eidolon-reader" }
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 eidolon-sim = { path = "../eidolon-sim" }

@@ -1,10 +1,10 @@
-//! shadcn **Lyra** e-ink renderer for Eidolon (`1440×1920`, 300 PPI).
+//! Paper & Ink editorial stationery renderer for Eidolon (`1440×1920`, 300 PPI).
 //!
-//! Strict `0px` corners, JetBrains Mono UI controls/telemetry, Atkinson
-//! Hyperlegible titles & reading text, crisp monochrome contrast, and explicit
-//! dirty-rect waveform routing.
+//! Designed around generous paper whitespace, 1px graphite hairlines, fine
+//! stationery grids, Newsreader serif titles & prose, Atkinson Hyperlegible
+//! calm UI controls, and quiet tabular numerals.
 
-use eidolon_gfx::{color, FontWeight, TextAlign};
+use eidolon_gfx::{FontWeight, TextAlign};
 use eidolon_hal::{Rect, RefreshMode};
 use eidolon_library::{BookFormat, BookRecord, ShelfKind};
 use eidolon_notes::{draw_template, render_stroke, PageTemplate, PenTool};
@@ -12,17 +12,14 @@ use eidolon_reader::ReaderKind;
 
 use crate::components::{
     self as ui,
-    theme::{self, BODY_FONT, UI_FONT},
-    BadgeVariant, ButtonVariant,
+    theme::{self, NUM, SANS, SERIF},
+    ButtonStyle,
 };
 use crate::state::{Action, EidolonApp, HitTarget, LibraryViewMode, Overlay, Screen};
 
-const MARGIN_X: i32 = 44;
-const STATUS_H: i32 = 84;
-const TABS_Y: i32 = STATUS_H;
-const TABS_H: i32 = 84;
-const CONTENT_Y: i32 = TABS_Y + TABS_H;
-const FOOTER_H: i32 = 120;
+const MARGIN_X: i32 = 56;
+const HEADER_H: i32 = 108;
+const FOOTER_H: i32 = 104;
 
 pub fn render_app(app: &mut EidolonApp, mode: RefreshMode) {
     app.hits.clear();
@@ -30,28 +27,28 @@ pub fn render_app(app: &mut EidolonApp, mode: RefreshMode) {
     let h = app.canvas.height() as i32;
 
     app.canvas
-        .fill_rect(Rect::new(0, 0, w as u32, h as u32), theme::BACKGROUND);
+        .fill_rect(Rect::new(0, 0, w as u32, h as u32), theme::PAPER);
 
-    if app.screen == Screen::Reader {
-        draw_reader_screen(app);
-    } else {
-        draw_status_bar(app);
-        draw_nav_tabs(app);
-
-        match app.screen {
-            Screen::Library => draw_library(app),
-            Screen::Notes => draw_notes_preview(app),
-            Screen::Addons => draw_addons_preview(app),
-            Screen::Bench => draw_bench_screen(app),
-            Screen::Reader => unreachable!(),
+    match app.screen {
+        Screen::Reader => draw_reader_screen(app),
+        Screen::Sleep => draw_sleep_screen(app),
+        _ => {
+            draw_folio_header(app);
+            match app.screen {
+                Screen::Library => draw_library(app),
+                Screen::Notes => draw_notes_studio(app),
+                Screen::Addons => draw_catalogs(app),
+                Screen::Bench => draw_tools_screen(app),
+                Screen::Reader | Screen::Sleep => unreachable!(),
+            }
         }
     }
 
     match app.overlay.clone() {
         Overlay::None => {}
-        Overlay::QuickDrawer => draw_quick_drawer(app),
+        Overlay::QuickDrawer => draw_controls_sheet(app),
         Overlay::BookDetail(idx) => draw_book_detail(app, idx),
-        Overlay::Search => draw_search_overlay(app),
+        Overlay::Search => draw_search_sheet(app),
         Overlay::ReaderHud => draw_reader_hud(app),
         Overlay::ReaderToc => draw_reader_toc(app),
     }
@@ -59,205 +56,169 @@ pub fn render_app(app: &mut EidolonApp, mode: RefreshMode) {
     app.canvas.mark_full_dirty(mode);
 }
 
-fn draw_status_bar(app: &mut EidolonApp) {
+/// Calm single-row editorial folio header with quiet masthead, inline section
+/// links, and hushed status/controls on the right.
+fn draw_folio_header(app: &mut EidolonApp) {
     let w = app.canvas.width() as i32;
-    app.canvas
-        .fill_rect(Rect::new(0, 0, w as u32, STATUS_H as u32), theme::BACKGROUND);
-    ui::separator(&mut app.canvas, 0, STATUS_H - 2, w as u32, true);
 
-    // Solid Lyra brand mark block
-    let logo_r = Rect::new(MARGIN_X, 16, 178, 52);
-    app.canvas.fill_rect(logo_r, theme::PRIMARY);
+    // Quiet serif masthead
     app.atlas.draw_text_ex(
         &mut app.canvas,
-        "EIDOLON",
-        logo_r.x + logo_r.w as i32 / 2,
-        logo_r.y + 11,
-        UI_FONT,
+        "Eidolon",
+        MARGIN_X,
+        28,
+        SERIF,
         FontWeight::Bold,
-        29.0,
-        theme::PRIMARY_FOREGROUND,
-        TextAlign::Center,
-    );
-
-    let count_badge = if app.scanning {
-        format!("{} ITEMS / SCANNING", app.books.len())
-    } else {
-        format!("{} ITEMS", app.books.len())
-    };
-    app.atlas.draw_text_ex(
-        &mut app.canvas,
-        &count_badge,
-        logo_r.right() + 20,
-        29,
-        UI_FONT,
-        FontWeight::Regular,
-        22.0,
-        theme::MUTED_FOREGROUND,
+        44.0,
+        theme::INK,
         TextAlign::Left,
     );
 
-    // Right controls
-    let quick_rect = Rect::new(w - MARGIN_X - 168, 16, 168, 52);
-    let quick_variant = if app.overlay == Overlay::QuickDrawer {
-        ButtonVariant::Default
-    } else {
-        ButtonVariant::Outline
-    };
-    ui::button(
+    if app.scanning {
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            "indexing…",
+            MARGIN_X + 186,
+            45,
+            SERIF,
+            FontWeight::Italic,
+            23.0,
+            theme::SLATE,
+            TextAlign::Left,
+        );
+    }
+
+    // Far right: battery + Controls trigger
+    let ctrl_r = Rect::new(w - MARGIN_X - 134, 24, 134, 62);
+    ui::nav_item(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        quick_rect,
-        "QUICK",
-        quick_variant,
-        23.0,
+        ctrl_r,
+        "Controls",
+        app.overlay == Overlay::QuickDrawer,
+        25.0,
         Action::ToggleQuickDrawer,
     );
 
-    let refresh_rect = Rect::new(quick_rect.x - 134, 16, 120, 52);
-    ui::button(
-        &mut app.canvas,
-        &mut app.atlas,
-        &mut app.hits,
-        refresh_rect,
-        "FLASH",
-        ButtonVariant::Outline,
-        22.0,
-        Action::FullRefresh,
-    );
-
-    let status_text = format!(
-        "WIFI:{}  LIT:{:02}%  BAT:{:02}%{}",
-        if app.system_status.wifi_enabled { "ON" } else { "OFF" },
-        app.system_status.frontlight_brightness,
+    let bat_x = ctrl_r.x - 16;
+    app.canvas.draw_vline(bat_x, 38, 34, 1, theme::HAIRLINE);
+    let bat_label = format!(
+        "{}%{}",
         app.system_status.battery_percent,
-        if app.system_status.charging { "+" } else { "" },
+        if app.system_status.charging { "+" } else { "" }
     );
     app.atlas.draw_text_ex(
         &mut app.canvas,
-        &status_text,
-        refresh_rect.x - 24,
-        30,
-        UI_FONT,
+        &bat_label,
+        bat_x - 18,
+        44,
+        NUM,
         FontWeight::Regular,
         21.0,
-        theme::FOREGROUND,
+        theme::SLATE,
         TextAlign::Right,
     );
-}
 
-fn draw_nav_tabs(app: &mut EidolonApp) {
-    let w = app.canvas.width() as i32;
-    app.canvas
-        .fill_rect(Rect::new(0, TABS_Y, w as u32, TABS_H as u32), theme::MUTED);
-    ui::separator(&mut app.canvas, 0, TABS_Y + TABS_H - 2, w as u32, true);
-
-    let tab_count = Screen::ALL.len() as i32;
-    let tab_w = (w - MARGIN_X * 2) / tab_count;
-    for (idx, screen) in Screen::ALL.into_iter().enumerate() {
-        let rx = MARGIN_X + (idx as i32) * tab_w;
-        let rect = Rect::new(rx, TABS_Y, tab_w as u32, TABS_H as u32);
-        let active = app.screen == screen;
-        if active {
-            app.canvas.fill_rect(
-                Rect::new(rx, TABS_Y, tab_w as u32, TABS_H as u32 - 2),
-                theme::BACKGROUND,
-            );
-            app.canvas
-                .draw_vline(rx, TABS_Y, TABS_H as u32, 2, theme::BORDER);
-            app.canvas
-                .draw_vline(rx + tab_w - 2, TABS_Y, TABS_H as u32, 2, theme::BORDER);
-            app.canvas.fill_rect(
-                Rect::new(rx, TABS_Y + TABS_H - 8, tab_w as u32, 8),
-                theme::PRIMARY,
-            );
-        }
-        let label = screen.label().to_ascii_uppercase();
-        app.atlas.draw_text_ex(
+    // Inline section navigation (Library · Notes · Catalogs · Tools)
+    let nav_items = [
+        (Screen::Library, 128),
+        (Screen::Notes, 110),
+        (Screen::Addons, 136),
+        (Screen::Bench, 102),
+    ];
+    let total_nav_w: i32 = nav_items.iter().map(|(_, nw)| *nw).sum::<i32>() + 3 * 16;
+    let mut nx = (bat_x - 108 - total_nav_w).max(MARGIN_X + 260);
+    for (screen, nw) in nav_items {
+        let r = Rect::new(nx, 24, nw as u32, 62);
+        ui::nav_item(
             &mut app.canvas,
-            &label,
-            rx + tab_w / 2,
-            TABS_Y + 27,
-            UI_FONT,
-            if active { FontWeight::Bold } else { FontWeight::Regular },
-            24.0,
-            if active {
-                theme::FOREGROUND
-            } else {
-                theme::MUTED_FOREGROUND
-            },
-            TextAlign::Center,
+            &mut app.atlas,
+            &mut app.hits,
+            r,
+            screen.label(),
+            app.screen == screen,
+            26.0,
+            Action::SwitchScreen(screen),
         );
-        app.hits.push(HitTarget {
-            rect,
-            action: Action::SwitchScreen(screen),
-        });
+        nx += nw + 16;
     }
+
+    ui::rule(
+        &mut app.canvas,
+        MARGIN_X,
+        HEADER_H - 1,
+        (w - MARGIN_X * 2) as u32,
+    );
 }
 
 fn draw_library(app: &mut EidolonApp) {
     let w = app.canvas.width() as i32;
     let h = app.canvas.height() as i32;
 
-    // Toolbar row: Shelf segmented triggers + Search / Sort / View
-    let bar_y = CONTENT_Y + 22;
-    let bar_h = 62u32;
-    let shelves = [ShelfKind::All, ShelfKind::Reading, ShelfKind::Books, ShelfKind::Manga];
+    // Quiet shelf & view strip directly on open paper
+    let bar_y = HEADER_H + 16;
+    let bar_h = 56u32;
+
+    let shelves = [
+        (ShelfKind::All, 84),
+        (ShelfKind::Reading, 136),
+        (ShelfKind::Books, 114),
+        (ShelfKind::Manga, 122),
+    ];
     let mut sx = MARGIN_X;
-    for shelf in shelves {
-        let pw = 148u32;
-        let r = Rect::new(sx, bar_y, pw, bar_h);
+    for (shelf, sw) in shelves {
+        let r = Rect::new(sx, bar_y, sw as u32, bar_h);
         let active = app.filter.shelf.unwrap_or(ShelfKind::All) == shelf;
-        let label = shelf.label().to_ascii_uppercase();
-        ui::button(
+        ui::marker_item(
             &mut app.canvas,
             &mut app.atlas,
             &mut app.hits,
             r,
-            &label,
-            if active { ButtonVariant::Default } else { ButtonVariant::Outline },
-            21.0,
+            shelf.label(),
+            active,
+            25.0,
             Action::SelectShelf(shelf),
         );
-        sx += pw as i32 + 12;
+        sx += sw + 18;
     }
 
+    // Right quiet actions: View toggle, Sort toggle, Search
     let view_label = match app.view_mode {
-        LibraryViewMode::Grid => "VIEW:GRID",
-        LibraryViewMode::List => "VIEW:LIST",
+        LibraryViewMode::Grid => "Index",
+        LibraryViewMode::List => "Covers",
     };
-    let view_r = Rect::new(w - MARGIN_X - 188, bar_y, 188, bar_h);
+    let view_r = Rect::new(w - MARGIN_X - 118, bar_y + 4, 118, 48);
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
         view_r,
         view_label,
-        ButtonVariant::Outline,
-        21.0,
+        ButtonStyle::Hairline,
+        22.0,
         Action::ToggleViewMode,
     );
 
-    let sort_label = format!("SORT:{}", app.filter.sort.label().to_ascii_uppercase());
-    let sort_r = Rect::new(view_r.x - 12 - 216, bar_y, 216, bar_h);
+    let sort_label = format!("By {}", app.filter.sort.label());
+    let sort_r = Rect::new(view_r.x - 14 - 154, bar_y + 4, 154, 48);
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
         sort_r,
         &sort_label,
-        ButtonVariant::Outline,
-        21.0,
+        ButtonStyle::Hairline,
+        22.0,
         Action::CycleSort,
     );
 
     let search_label = if app.filter.query.is_empty() {
-        "SEARCH".to_string()
+        "Search".to_string()
     } else {
-        format!("/{}", app.filter.query)
+        format!("“{}”", app.filter.query)
     };
-    let search_r = Rect::new(sort_r.x - 12 - 196, bar_y, 196, bar_h);
+    let search_r = Rect::new(sort_r.x - 14 - 156, bar_y + 4, 156, 48);
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
@@ -265,11 +226,11 @@ fn draw_library(app: &mut EidolonApp) {
         search_r,
         &search_label,
         if app.filter.query.is_empty() {
-            ButtonVariant::Outline
+            ButtonStyle::Hairline
         } else {
-            ButtonVariant::Default
+            ButtonStyle::Ink
         },
-        21.0,
+        22.0,
         Action::OpenSearch,
     );
 
@@ -282,186 +243,199 @@ fn draw_library(app: &mut EidolonApp) {
     let end = (start + per_page).min(app.books.len());
 
     if app.books.is_empty() {
-        let empty_r = Rect::new(MARGIN_X, body_top + 180, (w - MARGIN_X * 2) as u32, 220);
-        ui::card(&mut app.canvas, empty_r, theme::MUTED, theme::BORDER, 2);
+        let mid_y = body_top + body_h / 3;
         app.atlas.draw_text_ex(
             &mut app.canvas,
-            "NO MATCHING BOOKS",
+            "Your shelf is quiet",
             w / 2,
-            empty_r.y + 64,
-            UI_FONT,
+            mid_y,
+            SERIF,
             FontWeight::Bold,
-            30.0,
-            theme::FOREGROUND,
+            38.0,
+            theme::INK,
             TextAlign::Center,
         );
         app.atlas.draw_text_ex(
             &mut app.canvas,
-            "Copy EPUB, CBZ, or PDF files to /mnt/onboard or clear your search filter.",
+            "Place EPUB, CBZ, or PDF volumes on your reader, or adjust your search.",
             w / 2,
-            empty_r.y + 122,
-            BODY_FONT,
-            FontWeight::Regular,
+            mid_y + 58,
+            SERIF,
+            FontWeight::Italic,
             26.0,
-            theme::MUTED_FOREGROUND,
+            theme::SLATE,
             TextAlign::Center,
         );
     } else {
         match app.view_mode {
             LibraryViewMode::Grid => draw_book_grid(app, start, end, body_top, body_h),
-            LibraryViewMode::List => draw_book_list(app, start, end, body_top, body_h),
+            LibraryViewMode::List => draw_book_index(app, start, end, body_top, body_h),
         }
     }
 
     draw_pagination_footer(app, footer_y);
 }
 
+/// Editorial bookshelf grid: covers sit directly on clean white paper without
+/// bulky enclosing card chrome, accompanied by serif title, italic author, and
+/// a whisper-thin 3px reading thread.
 fn draw_book_grid(app: &mut EidolonApp, start: usize, end: usize, body_top: i32, body_h: i32) {
     let w = app.canvas.width() as i32;
     let cols = 3;
     let rows = 2;
-    let gap_x = 32;
-    let gap_y = 28;
+    let gap_x = 48;
+    let gap_y = 40;
     let usable_w = w - MARGIN_X * 2;
-    let card_w = (usable_w - gap_x * (cols - 1)) / cols;
-    let card_h = (body_h - gap_y * (rows - 1)) / rows;
+    let col_w = (usable_w - gap_x * (cols - 1)) / cols;
+    let row_h = (body_h - gap_y * (rows - 1)) / rows;
 
     let slice: Vec<BookRecord> = app.books[start..end].to_vec();
     for (slot, book) in slice.iter().enumerate() {
         let col = (slot as i32) % cols;
         let row = (slot as i32) / cols;
-        let x = MARGIN_X + col * (card_w + gap_x);
-        let y = body_top + row * (card_h + gap_y);
-        let card_r = Rect::new(x, y, card_w as u32, card_h as u32);
+        let x = MARGIN_X + col * (col_w + gap_x);
+        let y = body_top + row * (row_h + gap_y);
+        let cell = Rect::new(x, y, col_w as u32, row_h as u32);
 
-        ui::card(&mut app.canvas, card_r, theme::CARD, theme::BORDER, 2);
-
-        let pad = 18;
-        let cover_w = (card_w - pad * 2) as u32;
-        let cover_h = (card_h - 210).max(240) as u32;
-        let cover_r = Rect::new(x + pad, y + pad, cover_w, cover_h);
+        let cover_h = (row_h - 168).max(260) as u32;
+        let cover_r = Rect::new(x, y, col_w as u32, cover_h);
         draw_book_cover(app, book, cover_r);
 
-        let text_y = cover_r.bottom() + 16;
+        let text_y = cover_r.bottom() + 18;
         app.atlas.draw_text_wrapped_ex(
             &mut app.canvas,
             &book.title,
-            x + pad,
+            x,
             text_y,
-            card_w - pad * 2,
+            col_w,
             34,
             2,
-            BODY_FONT,
+            SERIF,
             FontWeight::Bold,
             27.0,
-            theme::FOREGROUND,
+            theme::INK,
         );
 
         app.atlas.draw_text_ellipsis_ex(
             &mut app.canvas,
             &book.author,
-            x + pad,
-            text_y + 76,
-            card_w - pad * 2,
-            BODY_FONT,
-            FontWeight::Regular,
-            22.0,
-            theme::MUTED_FOREGROUND,
+            x,
+            text_y + 74,
+            col_w - 110,
+            SERIF,
+            FontWeight::Italic,
+            23.0,
+            theme::SLATE,
         );
 
-        let bar_y = card_r.bottom() - 34;
-        let bar_w = (card_w - pad * 2 - 78).max(80) as u32;
-        ui::progress(
-            &mut app.canvas,
-            Rect::new(x + pad, bar_y + 7, bar_w, 10),
-            book.progress,
+        let meta_right = format!(
+            "{} · {}%",
+            book.format.as_str().to_ascii_lowercase(),
+            (book.progress * 100.0).round() as u32
         );
-        let pct = format!("{:3}%", (book.progress * 100.0).round() as u32);
         app.atlas.draw_text_ex(
             &mut app.canvas,
-            &pct,
-            card_r.right() - pad,
-            bar_y - 1,
-            UI_FONT,
-            FontWeight::Bold,
-            20.0,
-            theme::FOREGROUND,
+            &meta_right,
+            cell.right(),
+            text_y + 77,
+            NUM,
+            FontWeight::Regular,
+            18.0,
+            theme::GRAPHITE,
             TextAlign::Right,
         );
 
+        // Whisper-thin 3px reading thread along the bottom of the entry
+        ui::progress_thread(
+            &mut app.canvas,
+            Rect::new(x, cell.bottom() - 16, col_w as u32, 3),
+            book.progress,
+        );
+
         app.hits.push(HitTarget {
-            rect: card_r,
+            rect: cell,
             action: Action::OpenBook(start + slot),
         });
     }
 }
 
-fn draw_book_list(app: &mut EidolonApp, start: usize, end: usize, body_top: i32, body_h: i32) {
+/// Printed-stationery ledger / table-of-contents index view (10 entries/page).
+fn draw_book_index(app: &mut EidolonApp, start: usize, end: usize, body_top: i32, body_h: i32) {
     let w = app.canvas.width() as i32;
-    let rows = 9;
-    let gap = 12;
-    let row_h = (body_h - gap * (rows - 1)) / rows;
+    let rows = 10;
+    let row_h = body_h / rows;
     let usable_w = (w - MARGIN_X * 2) as u32;
+
+    ui::rule(&mut app.canvas, MARGIN_X, body_top, usable_w);
 
     let slice: Vec<BookRecord> = app.books[start..end].to_vec();
     for (slot, book) in slice.iter().enumerate() {
-        let y = body_top + (slot as i32) * (row_h + gap);
+        let y = body_top + (slot as i32) * row_h;
         let row_r = Rect::new(MARGIN_X, y, usable_w, row_h as u32);
-        ui::card(&mut app.canvas, row_r, theme::CARD, theme::BORDER, 2);
 
-        let thumb_h = (row_h - 22).max(60) as u32;
-        let thumb_w = (thumb_h * 2 / 3).max(48);
-        let thumb_r = Rect::new(row_r.x + 14, row_r.y + 11, thumb_w, thumb_h);
-        draw_mini_cover(app, book, thumb_r);
+        // Left ledger index number
+        let idx_str = format!("{:02}", start + slot + 1);
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            &idx_str,
+            row_r.x + 4,
+            row_r.y + 30,
+            NUM,
+            FontWeight::Regular,
+            22.0,
+            theme::GRAPHITE,
+            TextAlign::Left,
+        );
 
-        let tx = thumb_r.right() + 24;
-        let max_tw = (row_r.right() - 280 - tx).max(200);
+        let tx = row_r.x + 68;
+        let max_tw = (row_r.right() - 250 - tx).max(200);
         app.atlas.draw_text_ellipsis_ex(
             &mut app.canvas,
             &book.title,
             tx,
-            row_r.y + 22,
+            row_r.y + 24,
             max_tw,
-            BODY_FONT,
+            SERIF,
             FontWeight::Bold,
-            30.0,
-            theme::FOREGROUND,
+            31.0,
+            theme::INK,
         );
-        let meta = format!(
-            "{}  //  {}  //  {}",
+        let sub = format!(
+            "{}   ·   {}",
             book.author,
-            book.format.as_str(),
-            if book.shelf == "manga" { "MANGA" } else { "BOOK" }
+            book.format.as_str().to_ascii_lowercase()
         );
         app.atlas.draw_text_ellipsis_ex(
             &mut app.canvas,
-            &meta,
+            &sub,
             tx,
-            row_r.y + 68,
+            row_r.y + 72,
             max_tw,
-            UI_FONT,
-            FontWeight::Regular,
-            20.0,
-            theme::MUTED_FOREGROUND,
+            SERIF,
+            FontWeight::Italic,
+            24.0,
+            theme::SLATE,
         );
 
-        let pct_text = format!("{:3}%", (book.progress * 100.0).round() as u32);
+        let pct = format!("{}%", (book.progress * 100.0).round() as u32);
         app.atlas.draw_text_ex(
             &mut app.canvas,
-            &pct_text,
-            row_r.right() - 24,
-            row_r.y + 26,
-            UI_FONT,
-            FontWeight::Bold,
-            24.0,
-            theme::FOREGROUND,
+            &pct,
+            row_r.right() - 4,
+            row_r.y + 28,
+            NUM,
+            FontWeight::Regular,
+            22.0,
+            theme::INK,
             TextAlign::Right,
         );
-        ui::progress(
+        ui::progress_thread(
             &mut app.canvas,
-            Rect::new(row_r.right() - 224, row_r.y + 76, 200, 12),
+            Rect::new(row_r.right() - 184, row_r.y + 76, 180, 3),
             book.progress,
         );
+
+        ui::rule(&mut app.canvas, MARGIN_X, row_r.bottom() - 1, usable_w);
 
         app.hits.push(HitTarget {
             rect: row_r,
@@ -470,103 +444,99 @@ fn draw_book_list(app: &mut EidolonApp, start: usize, end: usize, body_top: i32,
     }
 }
 
+/// Draw embedded pre-dithered cover art or a refined cloth-bound typographic
+/// edition cover (zero loud corner badges).
 fn draw_book_cover(app: &mut EidolonApp, book: &BookRecord, rect: Rect) {
     if let Some(thumb) = app.thumbnail_for(book).cloned() {
-        app.canvas.fill_rect(rect, theme::MUTED);
+        app.canvas.fill_rect(rect, theme::PAPER_TINT);
         let ox = rect.x + ((rect.w as i32 - thumb.width as i32) / 2).max(0);
         let oy = rect.y + ((rect.h as i32 - thumb.height as i32) / 2).max(0);
-        app.canvas.blit_gray8(ox, oy, thumb.width, thumb.height, &thumb.pixels);
-        app.canvas.stroke_rect(rect, 2, theme::BORDER);
-    } else {
-        let bg = match book.format {
-            BookFormat::Cbz => color::CHARCOAL,
-            BookFormat::Pdf => color::LIGHT_GRAY,
-            _ => theme::MUTED,
-        };
-        let fg = if bg == color::CHARCOAL {
-            theme::PRIMARY_FOREGROUND
-        } else {
-            theme::FOREGROUND
-        };
-        app.canvas.fill_rect(rect, bg);
-        app.canvas.stroke_rect(rect, 2, theme::BORDER);
-        app.canvas.draw_vline(rect.x + 18, rect.y, rect.h, 2, fg);
-        app.canvas.fill_rect(Rect::new(rect.x + 32, rect.y + 26, rect.w - 52, 6), fg);
-        app.atlas.draw_text_wrapped_ex(
-            &mut app.canvas,
-            &book.title,
-            rect.x + 34,
-            rect.y + 62,
-            rect.w as i32 - 58,
-            40,
-            5,
-            BODY_FONT,
-            FontWeight::Bold,
-            31.0,
-            fg,
-        );
-        app.atlas.draw_text_ellipsis_ex(
-            &mut app.canvas,
-            &book.author,
-            rect.x + 34,
-            rect.bottom() - 82,
-            rect.w as i32 - 58,
-            UI_FONT,
-            FontWeight::Regular,
-            20.0,
-            fg,
-        );
+        app.canvas
+            .blit_gray8(ox, oy, thumb.width, thumb.height, &thumb.pixels);
+        app.canvas.stroke_rect(rect, 1, theme::HAIRLINE);
+        return;
     }
 
-    let badge_r = Rect::new(rect.right() - 88, rect.y + 10, 78, 32);
-    ui::badge(
-        &mut app.canvas,
-        &mut app.atlas,
-        badge_r,
-        book.format.as_str(),
-        BadgeVariant::Default,
-    );
-}
+    // Quiet cloth-bound edition cover
+    let is_dark = book.format == BookFormat::Cbz;
+    let bg = if is_dark {
+        theme::CHARCOAL
+    } else {
+        theme::PAPER_TINT
+    };
+    let fg = if is_dark { theme::PAPER } else { theme::INK };
+    let accent = if is_dark {
+        theme::HAIRLINE
+    } else {
+        theme::GRAPHITE
+    };
 
-fn draw_mini_cover(app: &mut EidolonApp, book: &BookRecord, rect: Rect) {
-    let bg = if book.format == BookFormat::Cbz {
-        color::CHARCOAL
-    } else {
-        theme::MUTED
-    };
-    let fg = if bg == color::CHARCOAL {
-        theme::PRIMARY_FOREGROUND
-    } else {
-        theme::FOREGROUND
-    };
     app.canvas.fill_rect(rect, bg);
-    app.canvas.stroke_rect(rect, 2, theme::BORDER);
+    app.canvas.stroke_rect(rect, 1, theme::INK);
+    // Subtle bookbinding spine crease
+    app.canvas.draw_vline(rect.x + 22, rect.y + 1, rect.h - 2, 1, accent);
+
+    // Classic ruled publisher cartouche
+    let inner = Rect::new(rect.x + 42, rect.y + 38, rect.w - 64, rect.h - 76);
+    app.canvas.stroke_rect(inner, 1, accent);
+
+    app.atlas.draw_text_wrapped_ex(
+        &mut app.canvas,
+        &book.title,
+        inner.x + 22,
+        inner.y + 36,
+        inner.w as i32 - 44,
+        40,
+        5,
+        SERIF,
+        FontWeight::Bold,
+        32.0,
+        fg,
+    );
+
+    let rule_y = inner.bottom() - 104;
+    app.canvas.draw_hline(inner.x + 22, rule_y, 56, 1, accent);
+
+    app.atlas.draw_text_ellipsis_ex(
+        &mut app.canvas,
+        &book.author,
+        inner.x + 22,
+        rule_y + 20,
+        inner.w as i32 - 44,
+        SERIF,
+        FontWeight::Italic,
+        24.0,
+        fg,
+    );
     app.atlas.draw_text_ex(
         &mut app.canvas,
-        book.format.as_str(),
-        rect.x + rect.w as i32 / 2,
-        rect.y + rect.h as i32 / 2 - 11,
-        UI_FONT,
-        FontWeight::Bold,
-        18.0,
-        fg,
-        TextAlign::Center,
+        &book.format.as_str().to_ascii_lowercase(),
+        inner.x + 22,
+        inner.bottom() - 36,
+        NUM,
+        FontWeight::Regular,
+        17.0,
+        accent,
+        TextAlign::Left,
     );
 }
 
 fn draw_pagination_footer(app: &mut EidolonApp, footer_y: i32) {
     let w = app.canvas.width() as i32;
-    ui::separator(&mut app.canvas, MARGIN_X, footer_y, (w - MARGIN_X * 2) as u32, true);
+    ui::rule(
+        &mut app.canvas,
+        MARGIN_X,
+        footer_y,
+        (w - MARGIN_X * 2) as u32,
+    );
 
-    let prev_r = Rect::new(MARGIN_X, footer_y + 22, 210, 72);
-    let next_r = Rect::new(w - MARGIN_X - 210, footer_y + 22, 210, 72);
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        prev_r,
-        "< PREV",
-        ButtonVariant::Outline,
+        Rect::new(MARGIN_X, footer_y + 20, 180, 62),
+        "‹ Previous",
+        ButtonStyle::Quiet,
         24.0,
         Action::PrevPage,
     );
@@ -574,71 +544,72 @@ fn draw_pagination_footer(app: &mut EidolonApp, footer_y: i32) {
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        next_r,
-        "NEXT >",
-        ButtonVariant::Outline,
+        Rect::new(w - MARGIN_X - 180, footer_y + 20, 180, 62),
+        "Next ›",
+        ButtonStyle::Quiet,
         24.0,
         Action::NextPage,
     );
 
     let total = app.total_pages();
-    let page_label = format!("PAGE {:02} / {:02}  //  LYRA E-INK", app.page + 1, total);
+    let page_label = format!("{}  /  {}", app.page + 1, total);
     app.atlas.draw_text_ex(
         &mut app.canvas,
         &page_label,
         w / 2,
-        footer_y + 44,
-        UI_FONT,
-        FontWeight::Bold,
-        24.0,
-        theme::FOREGROUND,
+        footer_y + 38,
+        NUM,
+        FontWeight::Regular,
+        22.0,
+        theme::SLATE,
         TextAlign::Center,
     );
 }
 
-fn draw_quick_drawer(app: &mut EidolonApp) {
+/// Calm double-hairline Controls vellum sheet.
+fn draw_controls_sheet(app: &mut EidolonApp) {
     let w = app.canvas.width() as i32;
-    let drawer = Rect::new(MARGIN_X, STATUS_H + 16, (w - MARGIN_X * 2) as u32, 646);
-    ui::dialog_frame(&mut app.canvas, drawer);
+    let sheet = Rect::new(MARGIN_X, HEADER_H + 14, (w - MARGIN_X * 2) as u32, 690);
+    ui::paper_sheet(&mut app.canvas, sheet);
 
+    let pad = 44;
     app.atlas.draw_text_ex(
         &mut app.canvas,
-        "QUICK CONTROLS",
-        drawer.x + 36,
-        drawer.y + 32,
-        UI_FONT,
+        "Device Controls",
+        sheet.x + pad,
+        sheet.y + 34,
+        SERIF,
         FontWeight::Bold,
-        30.0,
-        theme::FOREGROUND,
+        36.0,
+        theme::INK,
         TextAlign::Left,
     );
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(drawer.right() - 180, drawer.y + 22, 144, 56),
-        "CLOSE",
-        ButtonVariant::Default,
-        22.0,
+        Rect::new(sheet.right() - pad - 120, sheet.y + 28, 120, 50),
+        "Done",
+        ButtonStyle::Hairline,
+        23.0,
         Action::CloseOverlay,
     );
 
-    ui::separator(
+    ui::rule(
         &mut app.canvas,
-        drawer.x + 36,
-        drawer.y + 96,
-        drawer.w - 72,
-        false,
+        sheet.x + pad,
+        sheet.y + 98,
+        sheet.w - (pad * 2) as u32,
     );
 
     ui::slider_row(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        drawer.x + 36,
-        drawer.y + 122,
-        drawer.w as i32 - 72,
-        "FRONTLIGHT",
+        sheet.x + pad,
+        sheet.y + 124,
+        sheet.w as i32 - pad * 2,
+        "Frontlight",
         app.system_status.frontlight_brightness,
         Action::AdjustBrightness(-10),
         Action::AdjustBrightness(10),
@@ -648,154 +619,198 @@ fn draw_quick_drawer(app: &mut EidolonApp) {
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        drawer.x + 36,
-        drawer.y + 254,
-        drawer.w as i32 - 72,
-        "COMFORTLIGHT WARMTH",
+        sheet.x + pad,
+        sheet.y + 258,
+        sheet.w as i32 - pad * 2,
+        "Warmth",
         app.system_status.frontlight_warmth,
         Action::AdjustWarmth(-10),
         Action::AdjustWarmth(10),
     );
 
-    let btn_y = drawer.y + 404;
+    ui::rule(
+        &mut app.canvas,
+        sheet.x + pad,
+        sheet.y + 392,
+        sheet.w - (pad * 2) as u32,
+    );
+
+    let row1_y = sheet.y + 422;
     let gap = 20;
-    let bw = ((drawer.w as i32 - 72 - gap * 3) / 4) as u32;
-    let bh = 96u32;
+    let bw = ((sheet.w as i32 - pad * 2 - gap * 3) / 4) as u32;
+    let bh = 74u32;
 
     let wifi_label = if app.system_status.wifi_enabled {
-        "WIFI: ON"
+        "Wi-Fi: On"
     } else {
-        "WIFI: OFF"
+        "Wi-Fi: Off"
     };
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(drawer.x + 36, btn_y, bw, bh),
+        Rect::new(sheet.x + pad, row1_y, bw, bh),
         wifi_label,
         if app.system_status.wifi_enabled {
-            ButtonVariant::Default
+            ButtonStyle::Ink
         } else {
-            ButtonVariant::Outline
+            ButtonStyle::Hairline
         },
-        22.0,
+        23.0,
         Action::ToggleWifi,
     );
+
+    let auto_sleep = format!("Auto-sleep: {}", app.settings.auto_sleep_label());
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(drawer.x + 36 + (bw as i32 + gap), btn_y, bw, bh),
-        "FULL FLASH",
-        ButtonVariant::Outline,
+        Rect::new(sheet.x + pad + (bw as i32 + gap), row1_y, bw, bh),
+        &auto_sleep,
+        ButtonStyle::Hairline,
+        21.0,
+        Action::CycleAutoSleep,
+    );
+
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(sheet.x + pad + (bw as i32 + gap) * 2, row1_y, bw, bh),
+        "Clear screen",
+        ButtonStyle::Hairline,
         22.0,
         Action::FullRefresh,
     );
+
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(drawer.x + 36 + (bw as i32 + gap) * 2, btn_y, bw, bh),
-        "SLEEP",
-        ButtonVariant::Outline,
+        Rect::new(sheet.x + pad + (bw as i32 + gap) * 3, row1_y, bw, bh),
+        "Rest / Sleep",
+        ButtonStyle::Hairline,
         22.0,
         Action::Sleep,
     );
+
+    // Subtle bottom row: device colophon + Return to Kobo Nickel
+    let foot_y = sheet.bottom() - 102;
+    let colophon = format!(
+        "{}  ·  {}×{}  ·  {}",
+        app.device_info.model, app.device_info.width, app.device_info.height, app.device_info.backend
+    );
+    app.atlas.draw_text_ellipsis_ex(
+        &mut app.canvas,
+        &colophon,
+        sheet.x + pad,
+        foot_y + 22,
+        sheet.w as i32 - pad * 2 - 260,
+        SERIF,
+        FontWeight::Italic,
+        22.0,
+        theme::SLATE,
+    );
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(drawer.x + 36 + (bw as i32 + gap) * 3, btn_y, bw, bh),
-        "EXIT -> NICKEL",
-        ButtonVariant::Default,
-        21.0,
+        Rect::new(sheet.right() - pad - 230, foot_y + 4, 230, 56),
+        "Return to Nickel",
+        ButtonStyle::Tinted,
+        22.0,
         Action::ExitToNickel,
-    );
-
-    let info = format!(
-        "HW: {} ({}x{} @ {}DPI)  //  {}",
-        app.device_info.model,
-        app.device_info.width,
-        app.device_info.height,
-        app.device_info.dpi,
-        app.device_info.backend
-    );
-    app.atlas.draw_text_ellipsis_ex(
-        &mut app.canvas,
-        &info,
-        drawer.x + 36,
-        drawer.bottom() - 56,
-        drawer.w as i32 - 72,
-        UI_FONT,
-        FontWeight::Regular,
-        20.0,
-        theme::MUTED_FOREGROUND,
     );
 }
 
+/// Editorial book colophon detail sheet.
 fn draw_book_detail(app: &mut EidolonApp, idx: usize) {
     let Some(book) = app.books.get(idx).cloned() else {
         return;
     };
     let w = app.canvas.width() as i32;
     let h = app.canvas.height() as i32;
-    let modal = Rect::new(132, 400, (w - 264) as u32, (h - 860).min(880) as u32);
-    ui::dialog_frame(&mut app.canvas, modal);
+    let modal = Rect::new(136, 400, (w - 272) as u32, (h - 860).min(860) as u32);
+    ui::paper_sheet(&mut app.canvas, modal);
 
-    let cover_r = Rect::new(modal.x + 44, modal.y + 44, 340, 480);
+    let pad = 48;
+    let cover_r = Rect::new(modal.x + pad, modal.y + pad, 340, 490);
     draw_book_cover(app, &book, cover_r);
 
-    let tx = cover_r.right() + 40;
-    let tw = modal.right() - 44 - tx;
-    app.atlas.draw_text_wrapped_ex(
-        &mut app.canvas,
-        &book.title,
-        tx,
-        modal.y + 48,
-        tw,
-        46,
-        3,
-        BODY_FONT,
-        FontWeight::Bold,
-        38.0,
-        theme::FOREGROUND,
-    );
+    let tx = cover_r.right() + 44;
+    let tw = modal.right() - pad - tx;
+    let title_h = app
+        .atlas
+        .draw_text_wrapped_ex(
+            &mut app.canvas,
+            &book.title,
+            tx,
+            modal.y + pad + 4,
+            tw,
+            48,
+            3,
+            SERIF,
+            FontWeight::Bold,
+            40.0,
+            theme::INK,
+        )
+        .max(48);
+    let author_y = modal.y + pad + 14 + title_h;
     app.atlas.draw_text_ellipsis_ex(
         &mut app.canvas,
         &book.author,
         tx,
-        modal.y + 206,
+        author_y,
         tw,
-        BODY_FONT,
-        FontWeight::Regular,
+        SERIF,
+        FontWeight::Italic,
         30.0,
-        theme::MUTED_FOREGROUND,
+        theme::SLATE,
     );
 
-    ui::separator(&mut app.canvas, tx, modal.y + 260, tw as u32, false);
+    let rule_y = author_y + 54;
+    ui::rule(&mut app.canvas, tx, rule_y, tw as u32);
 
     let details = [
-        format!("FORMAT   : {}", book.format.as_str()),
-        format!("SHELF    : {}", book.shelf.to_ascii_uppercase()),
-        format!(
-            "PROGRESS : {}% ({}/{})",
-            (book.progress * 100.0).round() as u32,
-            book.current_page,
-            book.total_pages
+        ("Format", book.format.as_str().to_ascii_lowercase()),
+        ("Shelf", book.shelf.clone()),
+        (
+            "Progress",
+            format!(
+                "{}% ({} of {} pages)",
+                (book.progress * 100.0).round() as u32,
+                book.current_page,
+                book.total_pages
+            ),
         ),
-        format!("SIZE     : {:.1} MB", book.file_size as f64 / (1024.0 * 1024.0)),
+        (
+            "File size",
+            format!("{:.1} MB", book.file_size as f64 / (1024.0 * 1024.0)),
+        ),
     ];
-    for (i, line) in details.iter().enumerate() {
+    for (i, (k, v)) in details.iter().enumerate() {
+        let ry = rule_y + 28 + (i as i32) * 48;
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            k,
+            tx,
+            ry,
+            SANS,
+            FontWeight::Regular,
+            23.0,
+            theme::SLATE,
+            TextAlign::Left,
+        );
         app.atlas.draw_text_ellipsis_ex(
             &mut app.canvas,
-            line,
-            tx,
-            modal.y + 286 + (i as i32) * 44,
-            tw,
-            UI_FONT,
+            v,
+            tx + 148,
+            ry,
+            tw - 148,
+            SANS,
             FontWeight::Regular,
-            22.0,
-            theme::FOREGROUND,
+            23.0,
+            theme::INK,
         );
     }
 
@@ -803,65 +818,77 @@ fn draw_book_detail(app: &mut EidolonApp, idx: usize) {
     app.atlas.draw_text_ellipsis_ex(
         &mut app.canvas,
         &path_str,
-        modal.x + 44,
+        modal.x + pad,
         cover_r.bottom() + 40,
-        modal.w as i32 - 88,
-        UI_FONT,
+        modal.w as i32 - pad * 2,
+        NUM,
         FontWeight::Regular,
-        20.0,
-        theme::SUBTLE_FOREGROUND,
+        19.0,
+        theme::GRAPHITE,
     );
 
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(modal.x + 44, modal.bottom() - 116, 300, 74),
-        "READ NOW",
-        ButtonVariant::Default,
-        24.0,
+        Rect::new(modal.x + pad, modal.bottom() - 116, 260, 68),
+        "Open Book",
+        ButtonStyle::Ink,
+        25.0,
         Action::StartReading(idx),
     );
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(modal.right() - 256, modal.bottom() - 116, 212, 74),
-        "CLOSE",
-        ButtonVariant::Outline,
+        Rect::new(modal.right() - pad - 180, modal.bottom() - 116, 180, 68),
+        "Close",
+        ButtonStyle::Hairline,
         24.0,
         Action::CloseOverlay,
     );
 }
 
-fn draw_search_overlay(app: &mut EidolonApp) {
+/// Clean paper keyboard sheet for live library search.
+fn draw_search_sheet(app: &mut EidolonApp) {
     let w = app.canvas.width() as i32;
     let h = app.canvas.height() as i32;
     app.canvas
-        .fill_rect(Rect::new(0, h - 776, w as u32, 776), theme::BACKGROUND);
-    let sheet = Rect::new(36, h - 756, (w - 72) as u32, 720);
-    ui::dialog_frame(&mut app.canvas, sheet);
+        .fill_rect(Rect::new(0, h - 756, w as u32, 756), theme::PAPER);
+    let sheet = Rect::new(36, h - 736, (w - 72) as u32, 704);
+    ui::paper_sheet(&mut app.canvas, sheet);
 
-    let input_r = Rect::new(sheet.x + 28, sheet.y + 26, sheet.w - 352, 74);
-    ui::card(&mut app.canvas, input_r, theme::MUTED, theme::BORDER, 2);
+    let input_r = Rect::new(sheet.x + 36, sheet.y + 30, sheet.w - 364, 68);
+    app.canvas.fill_rect(input_r, theme::PAPER_TINT);
+    app.canvas.draw_hline(
+        input_r.x,
+        input_r.bottom() - 2,
+        input_r.w,
+        2,
+        theme::INK,
+    );
     let shown = if app.filter.query.is_empty() {
-        "SEARCH TITLE OR AUTHOR...".to_string()
+        "Search by title or author…".to_string()
     } else {
-        format!("{}_", app.filter.query)
+        format!("{}|", app.filter.query)
     };
     app.atlas.draw_text_ellipsis_ex(
         &mut app.canvas,
         &shown,
-        input_r.x + 22,
-        input_r.y + 22,
-        input_r.w as i32 - 44,
-        UI_FONT,
-        FontWeight::Bold,
-        27.0,
+        input_r.x + 20,
+        input_r.y + 18,
+        input_r.w as i32 - 40,
+        SERIF,
         if app.filter.query.is_empty() {
-            theme::SUBTLE_FOREGROUND
+            FontWeight::Italic
         } else {
-            theme::FOREGROUND
+            FontWeight::Regular
+        },
+        30.0,
+        if app.filter.query.is_empty() {
+            theme::SLATE
+        } else {
+            theme::INK
         },
     );
 
@@ -869,9 +896,9 @@ fn draw_search_overlay(app: &mut EidolonApp) {
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(input_r.right() + 14, sheet.y + 26, 136, 74),
-        "CLEAR",
-        ButtonVariant::Outline,
+        Rect::new(input_r.right() + 16, sheet.y + 30, 128, 68),
+        "Clear",
+        ButtonStyle::Hairline,
         22.0,
         Action::SearchClear,
     );
@@ -879,22 +906,22 @@ fn draw_search_overlay(app: &mut EidolonApp) {
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(sheet.right() - 164, sheet.y + 26, 136, 74),
-        "DONE",
-        ButtonVariant::Default,
+        Rect::new(sheet.right() - 164, sheet.y + 30, 128, 68),
+        "Done",
+        ButtonStyle::Ink,
         22.0,
         Action::CloseOverlay,
     );
 
-    let rows = ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"];
-    let mut ky = sheet.y + 136;
+    let rows = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
+    let mut ky = sheet.y + 132;
     for (r_idx, keys) in rows.iter().enumerate() {
-        let key_w = 116;
+        let key_w = 114;
         let gap = 10;
         let row_w = (keys.len() as i32) * key_w + ((keys.len() as i32) - 1) * gap;
         let mut kx = sheet.x + (sheet.w as i32 - row_w) / 2;
         for ch in keys.chars() {
-            let kr = Rect::new(kx, ky, key_w as u32, 106);
+            let kr = Rect::new(kx, ky, key_w as u32, 102);
             let label = ch.to_string();
             ui::button(
                 &mut app.canvas,
@@ -902,9 +929,9 @@ fn draw_search_overlay(app: &mut EidolonApp) {
                 &mut app.hits,
                 kr,
                 &label,
-                ButtonVariant::Outline,
+                ButtonStyle::Hairline,
                 28.0,
-                Action::SearchKey(ch.to_ascii_lowercase()),
+                Action::SearchKey(ch),
             );
             kx += key_w + gap;
         }
@@ -913,376 +940,140 @@ fn draw_search_overlay(app: &mut EidolonApp) {
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(kx + 8, ky, 158, 106),
-                "DEL",
-                ButtonVariant::Secondary,
-                24.0,
+                Rect::new(kx + 8, ky, 154, 102),
+                "Delete",
+                ButtonStyle::Tinted,
+                23.0,
                 Action::SearchBackspace,
             );
         }
-        ky += 124;
+        ky += 120;
     }
 
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(sheet.x + 320, ky + 6, sheet.w - 640, 92),
-        "SPACE",
-        ButtonVariant::Outline,
+        Rect::new(sheet.x + 320, ky + 6, sheet.w - 640, 88),
+        "Space",
+        ButtonStyle::Hairline,
         24.0,
         Action::SearchKey(' '),
     );
 }
 
-fn draw_bench_screen(app: &mut EidolonApp) {
-    let w = app.canvas.width() as i32;
-    let y0 = CONTENT_Y + 26;
-
-    app.atlas.draw_text_ex(
-        &mut app.canvas,
-        "HARDWARE PROBE // E-INK WAVEFORM BENCHMARK",
-        MARGIN_X,
-        y0,
-        UI_FONT,
-        FontWeight::Bold,
-        28.0,
-        theme::FOREGROUND,
-        TextAlign::Left,
-    );
-
-    let info_r = Rect::new(MARGIN_X, y0 + 52, (w - MARGIN_X * 2) as u32, 310);
-    ui::card(&mut app.canvas, info_r, theme::MUTED, theme::BORDER, 2);
-
-    let mut lines = vec![
-        format!(
-            "MODEL: {}  |  {}x{} @ {}DPI  |  SUNXI: {}",
-            app.device_info.model,
-            app.device_info.width,
-            app.device_info.height,
-            app.device_info.dpi,
-            if app.device_info.is_sunxi { "YES" } else { "SIM" }
-        ),
-        format!("BACKEND: {}", app.device_info.backend),
-    ];
-    if app.input_probe.is_empty() {
-        lines.push("INPUT: simulator virtual touch/buttons/stylus".to_string());
-    } else {
-        for dev in app.input_probe.iter().take(4) {
-            lines.push(format!("EVDEV: {dev}"));
-        }
-    }
-    for (i, line) in lines.iter().enumerate() {
-        app.atlas.draw_text_ellipsis_ex(
-            &mut app.canvas,
-            line,
-            info_r.x + 24,
-            info_r.y + 24 + (i as i32) * 44,
-            info_r.w as i32 - 48,
-            UI_FONT,
-            FontWeight::Regular,
-            21.0,
-            theme::FOREGROUND,
-        );
-    }
-
-    let btn_y = info_r.bottom() + 24;
-    let gap = 16;
-    let bw = ((w - MARGIN_X * 2 - gap * 3) / 4) as u32;
-    let bh = 84u32;
-    let modes = [
-        ("TEST A2", RefreshMode::FastA2),
-        ("TEST DU", RefreshMode::FastDu),
-        ("TEST GL16", RefreshMode::PartialGray),
-        ("TEST GC16", RefreshMode::FullClear),
-    ];
-    for (i, (label, mode)) in modes.into_iter().enumerate() {
-        let r = Rect::new(MARGIN_X + (i as i32) * (bw as i32 + gap), btn_y, bw, bh);
-        ui::button(
-            &mut app.canvas,
-            &mut app.atlas,
-            &mut app.hits,
-            r,
-            label,
-            ButtonVariant::Outline,
-            23.0,
-            Action::BenchRefresh(mode),
-        );
-    }
-
-    render_bench_patch(app);
-    render_bench_telemetry(app);
-    app.sketch_rect = Rect::new(MARGIN_X, 1280, (w - MARGIN_X * 2) as u32, 568);
-    draw_sketch_pad(app, "LIVE MPP 2.0 STYLUS & TOUCH A2 INK PAD");
-}
-
-pub fn render_bench_patch(app: &mut EidolonApp) -> Rect {
-    let w = app.canvas.width() as i32;
-    let patch = Rect::new(MARGIN_X, 686, (w - MARGIN_X * 2) as u32, 340);
-    let bg = if app.bench_toggle {
-        color::CHARCOAL
-    } else {
-        theme::BACKGROUND
-    };
-    let fg = if app.bench_toggle {
-        theme::PRIMARY_FOREGROUND
-    } else {
-        theme::FOREGROUND
-    };
-    ui::card(&mut app.canvas, patch, bg, theme::BORDER, 3);
-
-    let title = format!("WAVEFORM PATCH #{:03}", app.bench_counter);
-    app.atlas.draw_text_ex(
-        &mut app.canvas,
-        &title,
-        patch.x + 32,
-        patch.y + 32,
-        UI_FONT,
-        FontWeight::Bold,
-        32.0,
-        fg,
-        TextAlign::Left,
-    );
-    app.atlas.draw_text_ex(
-        &mut app.canvas,
-        "Tap any waveform trigger above to measure partial-region refresh speed & ghosting.",
-        patch.x + 32,
-        patch.y + 88,
-        BODY_FONT,
-        FontWeight::Regular,
-        26.0,
-        fg,
-        TextAlign::Left,
-    );
-
-    let ramp_y = patch.y + 166;
-    let ramp_w = (patch.w as i32 - 64) / 16;
-    for i in 0..16 {
-        let level = ((i as u8) << 4) | (i as u8);
-        let sw = Rect::new(patch.x + 32 + i * ramp_w, ramp_y, ramp_w as u32, 124);
-        app.canvas.fill_rect(sw, level);
-        app.canvas.stroke_rect(sw, 1, theme::BORDER);
-    }
-    patch
-}
-
-pub fn render_bench_telemetry(app: &mut EidolonApp) -> Rect {
-    let w = app.canvas.width() as i32;
-    let bar = Rect::new(MARGIN_X, 1052, (w - MARGIN_X * 2) as u32, 110);
-    ui::card(&mut app.canvas, bar, theme::MUTED, theme::BORDER, 2);
-    app.atlas.draw_text_ellipsis_ex(
-        &mut app.canvas,
-        &app.last_event_text,
-        bar.x + 24,
-        bar.y + 20,
-        bar.w as i32 - 48,
-        UI_FONT,
-        FontWeight::Bold,
-        22.0,
-        theme::FOREGROUND,
-    );
-    let refresh_line = match app.last_refresh {
-        Some(r) => format!(
-            "FLUSH: {}  RECT=({},{},{}x{})  ELAPSED={:.1}ms",
-            r.mode.label(),
-            r.region.x,
-            r.region.y,
-            r.region.w,
-            r.region.h,
-            r.duration.as_secs_f64() * 1000.0
-        ),
-        None => "FLUSH: initial frame".to_string(),
-    };
-    app.atlas.draw_text_ellipsis_ex(
-        &mut app.canvas,
-        &refresh_line,
-        bar.x + 24,
-        bar.y + 62,
-        bar.w as i32 - 48,
-        UI_FONT,
-        FontWeight::Regular,
-        20.0,
-        theme::MUTED_FOREGROUND,
-    );
-    bar
-}
-
-fn draw_sketch_pad(app: &mut EidolonApp, heading: &str) {
-    let r = app.sketch_rect;
-    app.atlas.draw_text_ex(
-        &mut app.canvas,
-        heading,
-        r.x,
-        r.y - 54,
-        UI_FONT,
-        FontWeight::Bold,
-        24.0,
-        theme::FOREGROUND,
-        TextAlign::Left,
-    );
-    ui::button(
-        &mut app.canvas,
-        &mut app.atlas,
-        &mut app.hits,
-        Rect::new(r.right() - 180, r.y - 68, 180, 54),
-        "CLEAR PAD",
-        ButtonVariant::Outline,
-        21.0,
-        Action::ClearSketch,
-    );
-    ui::card(&mut app.canvas, r, theme::BACKGROUND, theme::BORDER, 3);
-
-    let mut gy = r.y + 40;
-    while gy < r.bottom() - 20 {
-        let mut gx = r.x + 40;
-        while gx < r.right() - 20 {
-            app.canvas
-                .fill_rect(Rect::new(gx, gy, 3, 3), theme::BORDER_SUBTLE);
-            gx += 48;
-        }
-        gy += 48;
-    }
-
-    for seg in &app.sketch_strokes {
-        let gray = if seg.erase {
-            theme::BACKGROUND
-        } else {
-            theme::FOREGROUND
-        };
-        app.canvas
-            .draw_line(seg.x0, seg.y0, seg.x1, seg.y1, seg.width, gray);
-    }
-}
-
-fn draw_notes_preview(app: &mut EidolonApp) {
+/// Fine graph-paper journal Notes Studio: slim single-line page folio & pen tray
+/// leaving ~86% of the 1440×1920 screen as uninterrupted stationery paper.
+fn draw_notes_studio(app: &mut EidolonApp) {
     let w = app.canvas.width() as i32;
     let h = app.canvas.height() as i32;
-    let row1_y = CONTENT_Y + 20;
-    let row_h = 58u32;
+    let bar_y = HEADER_H + 14;
+    let bar_h = 56u32;
 
-    // Row 1: Notebook selector tabs + page stepper
-    let mut nx = MARGIN_X;
-    let nbs = app.notebooks.clone();
-    for (idx, nb) in nbs.iter().take(3).enumerate() {
-        let bw = 228u32;
-        let active = idx == app.active_notebook_idx;
-        let label = nb.title.to_ascii_uppercase();
-        ui::button(
-            &mut app.canvas,
-            &mut app.atlas,
-            &mut app.hits,
-            Rect::new(nx, row1_y, bw, row_h),
-            &label,
-            if active { ButtonVariant::Default } else { ButtonVariant::Outline },
-            19.0,
-            Action::NotesSelectNotebook(idx),
-        );
-        nx += bw as i32 + 10;
-    }
-    ui::button(
+    // Left: big quiet tabular page number + active notebook serif title + switchers
+    let page_num = format!("{:02}", app.active_note_page + 1);
+    app.atlas.draw_text_ex(
         &mut app.canvas,
-        &mut app.atlas,
-        &mut app.hits,
-        Rect::new(nx, row1_y, 118, row_h),
-        "+ NEW",
-        ButtonVariant::Secondary,
-        19.0,
-        Action::NotesNewNotebook,
+        &page_num,
+        MARGIN_X,
+        bar_y + 4,
+        NUM,
+        FontWeight::Bold,
+        42.0,
+        theme::INK,
+        TextAlign::Left,
     );
 
-    // Right page controls on Row 1
+    let nb_title = app
+        .active_notebook()
+        .map(|n| n.title.clone())
+        .unwrap_or_else(|| "Daily Notes".to_string());
+    let next_nb = if app.notebooks.is_empty() {
+        0
+    } else {
+        (app.active_notebook_idx + 1) % app.notebooks.len()
+    };
+    let title_r = Rect::new(MARGIN_X + 68, bar_y, 260, bar_h);
+    app.atlas.draw_text_ellipsis_ex(
+        &mut app.canvas,
+        &nb_title,
+        title_r.x,
+        bar_y + 10,
+        title_r.w as i32,
+        SERIF,
+        FontWeight::Bold,
+        32.0,
+        theme::INK,
+    );
+    app.hits.push(HitTarget {
+        rect: title_r,
+        action: Action::NotesSelectNotebook(next_nb),
+    });
+
+    // Subtle page & notebook controls
     let total_pages = app.active_notebook().map(|n| n.page_count).unwrap_or(1);
-    let add_r = Rect::new(w - MARGIN_X - 120, row1_y, 120, row_h);
-    let next_r = Rect::new(add_r.x - 10 - 76, row1_y, 76, row_h);
-    let pg_r = Rect::new(next_r.x - 10 - 134, row1_y, 134, row_h);
-    let prev_r = Rect::new(pg_r.x - 10 - 76, row1_y, 76, row_h);
+    let mut px = title_r.right() + 12;
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        prev_r,
-        "<",
-        ButtonVariant::Outline,
-        22.0,
+        Rect::new(px, bar_y + 6, 48, 44),
+        "‹",
+        ButtonStyle::Hairline,
+        24.0,
         Action::NotesPrevPage,
     );
-    ui::badge(
-        &mut app.canvas,
-        &mut app.atlas,
-        pg_r,
-        &format!("P.{:02}/{:02}", app.active_note_page + 1, total_pages),
-        BadgeVariant::Secondary,
-    );
+    px += 54;
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        next_r,
-        ">",
-        ButtonVariant::Outline,
-        22.0,
+        Rect::new(px, bar_y + 6, 48, 44),
+        "›",
+        ButtonStyle::Hairline,
+        24.0,
         Action::NotesNextPage,
     );
+    px += 54;
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        add_r,
-        "+ PAGE",
-        ButtonVariant::Outline,
+        Rect::new(px, bar_y + 6, 68, 44),
+        &format!("+/{total_pages}"),
+        ButtonStyle::Hairline,
         19.0,
         Action::NotesAddPage,
     );
 
-    // Row 2: Stylus tools + Template + Undo / Clear / Export SVG
-    let row2_y = row1_y + row_h as i32 + 14;
-    let mut tx = MARGIN_X;
-    for tool in PenTool::ALL {
-        let tw = 122u32;
-        ui::button(
-            &mut app.canvas,
-            &mut app.atlas,
-            &mut app.hits,
-            Rect::new(tx, row2_y, tw, row_h),
-            tool.label(),
-            if app.active_pen_tool == tool {
-                ButtonVariant::Default
-            } else {
-                ButtonVariant::Outline
-            },
-            19.0,
-            Action::NotesSelectTool(tool),
-        );
-        tx += tw as i32 + 10;
-    }
-
+    // Right: quiet ink tool markers + template + Undo / Clear / SVG
+    let svg_r = Rect::new(w - MARGIN_X - 74, bar_y + 6, 74, 44);
+    let clr_r = Rect::new(svg_r.x - 8 - 78, bar_y + 6, 78, 44);
+    let undo_r = Rect::new(clr_r.x - 8 - 78, bar_y + 6, 78, 44);
     let tmpl = app
         .active_notebook()
         .map(|n| n.template)
-        .unwrap_or(PageTemplate::Cornell);
-    let tmpl_r = Rect::new(tx + 12, row2_y, 210, row_h);
+        .unwrap_or(PageTemplate::Grid);
+    let tmpl_r = Rect::new(undo_r.x - 12 - 102, bar_y + 6, 102, 44);
+
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
         tmpl_r,
-        &format!("TMPL:{}", tmpl.label()),
-        ButtonVariant::Secondary,
-        19.0,
+        tmpl.label(),
+        ButtonStyle::Tinted,
+        20.0,
         Action::NotesCycleTemplate,
     );
-
-    let svg_r = Rect::new(w - MARGIN_X - 188, row2_y, 188, row_h);
-    let clr_r = Rect::new(svg_r.x - 10 - 118, row2_y, 118, row_h);
-    let undo_r = Rect::new(clr_r.x - 10 - 118, row2_y, 118, row_h);
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
         undo_r,
-        "UNDO",
-        ButtonVariant::Outline,
-        19.0,
+        "Undo",
+        ButtonStyle::Hairline,
+        20.0,
         Action::NotesUndo,
     );
     ui::button(
@@ -1290,9 +1081,9 @@ fn draw_notes_preview(app: &mut EidolonApp) {
         &mut app.atlas,
         &mut app.hits,
         clr_r,
-        "CLEAR",
-        ButtonVariant::Outline,
-        19.0,
+        "Clear",
+        ButtonStyle::Hairline,
+        20.0,
         Action::NotesClearPage,
     );
     ui::button(
@@ -1300,15 +1091,31 @@ fn draw_notes_preview(app: &mut EidolonApp) {
         &mut app.atlas,
         &mut app.hits,
         svg_r,
-        "EXPORT SVG",
-        ButtonVariant::Default,
-        19.0,
+        "SVG",
+        ButtonStyle::Hairline,
+        20.0,
         Action::NotesExportSvg,
     );
 
-    // Main vector drawing surface
-    let pad_y = row2_y + row_h as i32 + 18;
-    let pad_h = (h - pad_y - 66).max(400) as u32;
+    let mut tx = tmpl_r.x - 18;
+    for tool in PenTool::ALL.into_iter().rev() {
+        let tw = 88;
+        tx -= tw;
+        ui::marker_item(
+            &mut app.canvas,
+            &mut app.atlas,
+            &mut app.hits,
+            Rect::new(tx, bar_y + 4, tw as u32, 48),
+            tool.label(),
+            app.active_pen_tool == tool,
+            21.0,
+            Action::NotesSelectTool(tool),
+        );
+    }
+
+    // Open fine-stationery paper surface
+    let pad_y = bar_y + bar_h as i32 + 16;
+    let pad_h = (h - pad_y - 54).max(400) as u32;
     let pad_r = Rect::new(MARGIN_X, pad_y, (w - MARGIN_X * 2) as u32, pad_h);
     app.sketch_rect = pad_r;
 
@@ -1317,101 +1124,111 @@ fn draw_notes_preview(app: &mut EidolonApp) {
         render_stroke(&mut app.canvas, pad_r, stroke);
     }
 
-    // Bottom status bar
-    let status = format!(
-        "{}  //  {} STROKES",
-        app.notes_status,
-        app.active_note_strokes.len()
-    );
+    draw_notes_footer(app);
+}
+
+/// Redraw only the quiet 42px bottom colophon strip in Notes Studio so pen-up
+/// updates the stroke counter without disturbing the graph paper.
+pub fn draw_notes_footer(app: &mut EidolonApp) -> Rect {
+    let w = app.canvas.width() as i32;
+    let h = app.canvas.height() as i32;
+    let footer_r = Rect::new(MARGIN_X, h - 44, (w - MARGIN_X * 2) as u32, 40);
+    app.canvas.fill_rect(footer_r, theme::PAPER);
+    let n = app.active_note_strokes.len();
+    let noun = if n == 1 { "stroke" } else { "strokes" };
+    let status = format!("{}  ·  {} {}", app.notes_status, n, noun);
     app.atlas.draw_text_ellipsis_ex(
         &mut app.canvas,
         &status,
         MARGIN_X,
-        h - 46,
+        h - 40,
         w - MARGIN_X * 2,
-        UI_FONT,
-        FontWeight::Regular,
-        19.0,
-        theme::MUTED_FOREGROUND,
+        SERIF,
+        FontWeight::Italic,
+        20.0,
+        theme::SLATE,
     );
+    footer_r
 }
 
-fn draw_addons_preview(app: &mut EidolonApp) {
+/// Printed bookshop ledger for OPDS 1.2 & Stremio-style manifest catalogs.
+fn draw_catalogs(app: &mut EidolonApp) {
     let w = app.canvas.width() as i32;
     let h = app.canvas.height() as i32;
-    let y0 = CONTENT_Y + 26;
+    let y0 = HEADER_H + 24;
+    let usable_w = (w - MARGIN_X * 2) as u32;
 
     if let Some(feed_title) = app.active_catalog_title.clone() {
-        // Live Catalog Browser view
         ui::button(
             &mut app.canvas,
             &mut app.atlas,
             &mut app.hits,
-            Rect::new(MARGIN_X, y0, 220, 60),
-            "< PROVIDERS",
-            ButtonVariant::Outline,
-            21.0,
+            Rect::new(MARGIN_X, y0, 170, 50),
+            "‹ Sources",
+            ButtonStyle::Hairline,
+            22.0,
             Action::AddonsBackToProviders,
         );
         app.atlas.draw_text_ellipsis_ex(
             &mut app.canvas,
-            &feed_title.to_ascii_uppercase(),
-            MARGIN_X + 244,
-            y0 + 14,
-            w - MARGIN_X * 2 - 244,
-            UI_FONT,
+            &feed_title,
+            MARGIN_X + 194,
+            y0 + 6,
+            w - MARGIN_X * 2 - 194,
+            SERIF,
             FontWeight::Bold,
-            27.0,
-            theme::FOREGROUND,
+            34.0,
+            theme::INK,
         );
 
-        let items = app.catalog_items.clone();
-        let mut cy = y0 + 88;
-        for (idx, item) in items.iter().take(7).enumerate() {
-            let r = Rect::new(MARGIN_X, cy, (w - MARGIN_X * 2) as u32, 200);
-            ui::card(&mut app.canvas, r, theme::CARD, theme::BORDER, 2);
+        let list_top = y0 + 80;
+        ui::rule(&mut app.canvas, MARGIN_X, list_top, usable_w);
 
-            ui::badge(
-                &mut app.canvas,
-                &mut app.atlas,
-                Rect::new(r.x + 28, r.y + 24, 96, 36),
-                &item.format,
-                BadgeVariant::Default,
-            );
+        let items = app.catalog_items.clone();
+        let mut cy = list_top;
+        for (idx, item) in items.iter().take(7).enumerate() {
+            let row_h = 204;
+            let r = Rect::new(MARGIN_X, cy, usable_w, row_h as u32);
+
             app.atlas.draw_text_ellipsis_ex(
                 &mut app.canvas,
                 &item.title,
-                r.x + 142,
-                r.y + 22,
-                r.w as i32 - 390,
-                BODY_FONT,
+                r.x,
+                r.y + 24,
+                r.w as i32 - 220,
+                SERIF,
                 FontWeight::Bold,
-                31.0,
-                theme::FOREGROUND,
+                32.0,
+                theme::INK,
+            );
+            let byline = format!(
+                "{}  ·  {}",
+                item.author,
+                item.format.to_ascii_lowercase()
             );
             app.atlas.draw_text_ellipsis_ex(
                 &mut app.canvas,
-                &item.author,
-                r.x + 28,
-                r.y + 72,
-                r.w as i32 - 280,
-                UI_FONT,
-                FontWeight::Regular,
-                20.0,
-                theme::MUTED_FOREGROUND,
+                &byline,
+                r.x,
+                r.y + 70,
+                r.w as i32 - 220,
+                SERIF,
+                FontWeight::Italic,
+                24.0,
+                theme::SLATE,
             );
             app.atlas.draw_text_wrapped_ex(
                 &mut app.canvas,
                 &item.summary,
-                r.x + 28,
-                r.y + 110,
-                r.w as i32 - 280,
+                r.x,
+                r.y + 112,
+                r.w as i32 - 230,
                 32,
                 2,
-                BODY_FONT,
+                SANS,
                 FontWeight::Regular,
-                23.0,
-                theme::FOREGROUND,
+                22.0,
+                theme::CHARCOAL,
             );
 
             let has_dl = item.download_url.is_some();
@@ -1419,128 +1236,420 @@ fn draw_addons_preview(app: &mut EidolonApp) {
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(r.right() - 224, r.y + 62, 196, 74),
-                if has_dl { "DOWNLOAD" } else { "NO LINK" },
+                Rect::new(r.right() - 172, r.y + 66, 172, 60),
+                if has_dl { "Download" } else { "Unavailable" },
                 if has_dl {
-                    ButtonVariant::Default
+                    ButtonStyle::Ink
                 } else {
-                    ButtonVariant::Secondary
+                    ButtonStyle::Tinted
                 },
-                21.0,
+                22.0,
                 Action::AddonsDownloadItem(idx),
             );
-            cy += 216;
+            ui::rule(&mut app.canvas, MARGIN_X, r.bottom() - 1, usable_w);
+            cy += row_h;
         }
     } else {
-        // Installed Providers list
         app.atlas.draw_text_ex(
             &mut app.canvas,
-            "CATALOGS & ADDON PROVIDERS",
+            "Catalog Sources",
             MARGIN_X,
             y0,
-            UI_FONT,
+            SERIF,
             FontWeight::Bold,
-            28.0,
-            theme::FOREGROUND,
+            36.0,
+            theme::INK,
             TextAlign::Left,
         );
         ui::button(
             &mut app.canvas,
             &mut app.atlas,
             &mut app.hits,
-            Rect::new(w - MARGIN_X - 260, y0 - 8, 260, 58),
-            "DEMO CATALOG",
-            ButtonVariant::Outline,
-            20.0,
+            Rect::new(w - MARGIN_X - 210, y0, 210, 50),
+            "Sample Catalog",
+            ButtonStyle::Hairline,
+            22.0,
             Action::AddonsLoadDemoCatalog,
         );
         app.atlas.draw_text_ex(
             &mut app.canvas,
-            "Connect OPDS 1.2 feeds or Stremio-style manifest.json providers via addons.json.",
+            "OPDS 1.2 feeds and custom manifest.json endpoints configured in addons.json.",
             MARGIN_X,
-            y0 + 52,
-            BODY_FONT,
-            FontWeight::Regular,
+            y0 + 54,
+            SERIF,
+            FontWeight::Italic,
             25.0,
-            theme::MUTED_FOREGROUND,
+            theme::SLATE,
             TextAlign::Left,
         );
 
-        let providers = app.addons_registry.providers.clone();
-        let mut cy = y0 + 114;
-        for (idx, p) in providers.iter().take(6).enumerate() {
-            let r = Rect::new(MARGIN_X, cy, (w - MARGIN_X * 2) as u32, 224);
-            ui::card(&mut app.canvas, r, theme::CARD, theme::BORDER, 2);
+        let list_top = y0 + 110;
+        ui::rule(&mut app.canvas, MARGIN_X, list_top, usable_w);
 
-            ui::badge(
-                &mut app.canvas,
-                &mut app.atlas,
-                Rect::new(r.x + 28, r.y + 24, 136, 36),
-                p.kind.label(),
-                BadgeVariant::Default,
-            );
+        let providers = app.addons_registry.providers.clone();
+        let mut cy = list_top;
+        for (idx, p) in providers.iter().take(6).enumerate() {
+            let row_h = 212;
+            let r = Rect::new(MARGIN_X, cy, usable_w, row_h as u32);
+
             app.atlas.draw_text_ellipsis_ex(
                 &mut app.canvas,
                 &p.name,
-                r.x + 182,
-                r.y + 22,
-                r.w as i32 - 440,
-                BODY_FONT,
+                r.x,
+                r.y + 26,
+                r.w as i32 - 220,
+                SERIF,
                 FontWeight::Bold,
-                31.0,
-                theme::FOREGROUND,
+                32.0,
+                theme::INK,
             );
+            let tag = format!("{}  ·  {}", p.kind.label().to_ascii_lowercase(), p.url);
             app.atlas.draw_text_ellipsis_ex(
                 &mut app.canvas,
-                &p.url,
-                r.x + 28,
+                &tag,
+                r.x,
                 r.y + 74,
-                r.w as i32 - 280,
-                UI_FONT,
+                r.w as i32 - 220,
+                NUM,
                 FontWeight::Regular,
                 19.0,
-                theme::SUBTLE_FOREGROUND,
+                theme::GRAPHITE,
             );
             app.atlas.draw_text_wrapped_ex(
                 &mut app.canvas,
                 &p.description,
-                r.x + 28,
+                r.x,
                 r.y + 114,
-                r.w as i32 - 280,
+                r.w as i32 - 220,
                 34,
                 2,
-                BODY_FONT,
+                SANS,
                 FontWeight::Regular,
-                24.0,
-                theme::MUTED_FOREGROUND,
+                23.0,
+                theme::CHARCOAL,
             );
 
             ui::button(
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(r.right() - 224, r.y + 74, 196, 74),
-                "BROWSE",
-                ButtonVariant::Default,
-                22.0,
+                Rect::new(r.right() - 168, r.y + 74, 168, 60),
+                "Browse",
+                ButtonStyle::Hairline,
+                23.0,
                 Action::AddonsBrowseProvider(idx),
             );
-            cy += 242;
+            ui::rule(&mut app.canvas, MARGIN_X, r.bottom() - 1, usable_w);
+            cy += row_h;
         }
     }
 
-    // Bottom status bar
-    ui::separator(&mut app.canvas, MARGIN_X, h - 74, (w - MARGIN_X * 2) as u32, false);
     app.atlas.draw_text_ellipsis_ex(
         &mut app.canvas,
         &app.addons_status,
         MARGIN_X,
-        h - 52,
+        h - 46,
         w - MARGIN_X * 2,
-        UI_FONT,
+        SERIF,
+        FontWeight::Italic,
+        21.0,
+        theme::SLATE,
+    );
+}
+
+/// Calm editorial hardware diagnostics, waveform specimen & touch crosshair check.
+fn draw_tools_screen(app: &mut EidolonApp) {
+    let w = app.canvas.width() as i32;
+    let y0 = HEADER_H + 24;
+    let usable_w = (w - MARGIN_X * 2) as u32;
+
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "Display & Input Specimen",
+        MARGIN_X,
+        y0,
+        SERIF,
+        FontWeight::Bold,
+        36.0,
+        theme::INK,
+        TextAlign::Left,
+    );
+
+    let info_y = y0 + 58;
+    let mut lines = vec![format!(
+        "{}  ·  {}×{} at {} dpi  ·  {}",
+        app.device_info.model,
+        app.device_info.width,
+        app.device_info.height,
+        app.device_info.dpi,
+        app.device_info.backend
+    )];
+    if app.input_probe.is_empty() {
+        lines.push("Input: virtual simulator touch, buttons, and stylus".to_string());
+    } else {
+        for dev in app.input_probe.iter().take(4) {
+            lines.push(dev.clone());
+        }
+    }
+    for (i, line) in lines.iter().enumerate() {
+        app.atlas.draw_text_ellipsis_ex(
+            &mut app.canvas,
+            line,
+            MARGIN_X,
+            info_y + (i as i32) * 36,
+            usable_w as i32,
+            NUM,
+            FontWeight::Regular,
+            19.0,
+            theme::SLATE,
+        );
+    }
+
+    // Waveform trigger row
+    let btn_y = info_y + 196;
+    let gap = 16;
+    let bw = ((usable_w as i32 - gap * 3) / 4) as u32;
+    let modes = [
+        ("A2 Fast", RefreshMode::FastA2),
+        ("DU Mono", RefreshMode::FastDu),
+        ("GL16 Gray", RefreshMode::PartialGray),
+        ("GC16 Flash", RefreshMode::FullClear),
+    ];
+    for (i, (label, mode)) in modes.into_iter().enumerate() {
+        ui::button(
+            &mut app.canvas,
+            &mut app.atlas,
+            &mut app.hits,
+            Rect::new(MARGIN_X + (i as i32) * (bw as i32 + gap), btn_y, bw, 64),
+            label,
+            ButtonStyle::Hairline,
+            23.0,
+            Action::BenchRefresh(mode),
+        );
+    }
+
+    render_bench_patch(app);
+    render_bench_telemetry(app);
+
+    app.sketch_rect = Rect::new(MARGIN_X, 1210, usable_w, 640);
+    draw_calibration_pad(app);
+}
+
+pub fn render_bench_patch(app: &mut EidolonApp) -> Rect {
+    let w = app.canvas.width() as i32;
+    let patch = Rect::new(MARGIN_X, 650, (w - MARGIN_X * 2) as u32, 310);
+    let bg = if app.bench_toggle {
+        theme::CHARCOAL
+    } else {
+        theme::PAPER
+    };
+    let fg = if app.bench_toggle {
+        theme::PAPER
+    } else {
+        theme::INK
+    };
+    app.canvas.fill_rect(patch, bg);
+    app.canvas.stroke_rect(patch, 1, theme::INK);
+
+    let title = format!("Waveform specimen · pass {}", app.bench_counter);
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        &title,
+        patch.x + 28,
+        patch.y + 28,
+        SERIF,
+        FontWeight::Bold,
+        32.0,
+        fg,
+        TextAlign::Left,
+    );
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "Tap any waveform above to compare refresh speed and 16-level tonal clarity.",
+        patch.x + 28,
+        patch.y + 76,
+        SERIF,
+        FontWeight::Italic,
+        24.0,
+        fg,
+        TextAlign::Left,
+    );
+
+    let ramp_y = patch.y + 144;
+    let ramp_w = (patch.w as i32 - 56) / 16;
+    for i in 0..16 {
+        let level = ((i as u8) << 4) | (i as u8);
+        let sw = Rect::new(patch.x + 28 + i * ramp_w, ramp_y, ramp_w as u32, 124);
+        app.canvas.fill_rect(sw, level);
+        app.canvas.stroke_rect(sw, 1, theme::HAIRLINE);
+    }
+    patch
+}
+
+pub fn render_bench_telemetry(app: &mut EidolonApp) -> Rect {
+    let w = app.canvas.width() as i32;
+    let bar = Rect::new(MARGIN_X, 992, (w - MARGIN_X * 2) as u32, 92);
+    app.canvas.fill_rect(bar, theme::PAPER_TINT);
+    app.canvas.stroke_rect(bar, 1, theme::HAIRLINE);
+    app.atlas.draw_text_ellipsis_ex(
+        &mut app.canvas,
+        &app.last_event_text,
+        bar.x + 22,
+        bar.y + 16,
+        bar.w as i32 - 44,
+        SANS,
+        FontWeight::Bold,
+        23.0,
+        theme::INK,
+    );
+    let refresh_line = match app.last_refresh {
+        Some(r) => format!(
+            "Last flush: {}  ({}×{} at {},{})  {:.1} ms",
+            r.mode.label(),
+            r.region.w,
+            r.region.h,
+            r.region.x,
+            r.region.y,
+            r.duration.as_secs_f64() * 1000.0
+        ),
+        None => "Last flush: initial frame".to_string(),
+    };
+    app.atlas.draw_text_ellipsis_ex(
+        &mut app.canvas,
+        &refresh_line,
+        bar.x + 22,
+        bar.y + 52,
+        bar.w as i32 - 44,
+        NUM,
         FontWeight::Regular,
-        20.0,
-        theme::MUTED_FOREGROUND,
+        19.0,
+        theme::SLATE,
+    );
+    bar
+}
+
+fn draw_calibration_pad(app: &mut EidolonApp) {
+    let r = app.sketch_rect;
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "Touch & Stylus Accuracy Pad",
+        r.x,
+        r.y - 54,
+        SERIF,
+        FontWeight::Bold,
+        28.0,
+        theme::INK,
+        TextAlign::Left,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(r.right() - 140, r.y - 62, 140, 48),
+        "Clear",
+        ButtonStyle::Hairline,
+        21.0,
+        Action::ClearSketch,
+    );
+
+    draw_template(&mut app.canvas, r, PageTemplate::Grid);
+
+    for seg in &app.sketch_strokes {
+        let gray = if seg.erase { theme::PAPER } else { theme::INK };
+        app.canvas
+            .draw_line(seg.x0, seg.y0, seg.x1, seg.y1, seg.width, gray);
+    }
+
+    // Crisp calibration crosshair at last touch coordinate inside pad
+    if let Some((lx, ly)) = app.last_touch_pos {
+        if r.contains(lx, ly) {
+            app.canvas.draw_hline(lx - 24, ly, 49, 2, theme::INK);
+            app.canvas.draw_vline(lx, ly - 24, 49, 2, theme::INK);
+        }
+    }
+}
+
+/// Phase 5: Minimalist editorial book-cover Sleep Screen.
+fn draw_sleep_screen(app: &mut EidolonApp) {
+    let w = app.canvas.width() as i32;
+    let h = app.canvas.height() as i32;
+
+    // Subtle inset stationery border framing the whole resting screen
+    app.canvas
+        .stroke_rect(Rect::new(40, 40, (w - 80) as u32, (h - 80) as u32), 1, theme::HAIRLINE);
+
+    if let Some(book) = app.sleep_cover_book() {
+        let cw = 620u32;
+        let ch = 880u32;
+        let cover_r = Rect::new((w - cw as i32) / 2, 260, cw, ch);
+        draw_book_cover(app, &book, cover_r);
+
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            &book.title,
+            w / 2,
+            cover_r.bottom() + 64,
+            SERIF,
+            FontWeight::Bold,
+            46.0,
+            theme::INK,
+            TextAlign::Center,
+        );
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            &book.author,
+            w / 2,
+            cover_r.bottom() + 128,
+            SERIF,
+            FontWeight::Italic,
+            32.0,
+            theme::SLATE,
+            TextAlign::Center,
+        );
+
+        let bar_w = 340u32;
+        ui::progress_thread(
+            &mut app.canvas,
+            Rect::new((w - bar_w as i32) / 2, cover_r.bottom() + 196, bar_w, 3),
+            book.progress,
+        );
+
+        let prog = format!("{}% read", (book.progress * 100.0).round() as u32);
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            &prog,
+            w / 2,
+            cover_r.bottom() + 216,
+            NUM,
+            FontWeight::Regular,
+            21.0,
+            theme::GRAPHITE,
+            TextAlign::Center,
+        );
+    } else {
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            "Eidolon",
+            w / 2,
+            h / 2 - 48,
+            SERIF,
+            FontWeight::Bold,
+            64.0,
+            theme::INK,
+            TextAlign::Center,
+        );
+    }
+
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "Resting  ·  press power to wake",
+        w / 2,
+        h - 116,
+        SERIF,
+        FontWeight::Italic,
+        24.0,
+        theme::GRAPHITE,
+        TextAlign::Center,
     );
 }
 
@@ -1552,7 +1661,6 @@ fn draw_reader_screen(app: &mut EidolonApp) {
         app.canvas.blit_gray8(0, 0, w, h, &page.pixels);
     }
 
-    // Invisible tap zones (only active when no overlay is open, since overlays register hits later).
     let is_manga_rtl = app
         .reader
         .as_ref()
@@ -1600,34 +1708,29 @@ fn draw_reader_hud(app: &mut EidolonApp) {
         .unwrap_or_default();
     let cur_page = session.current_page;
     let total_pages = session.total_pages().max(1);
-    let cache_tag = app
-        .reader_page
-        .as_ref()
-        .map(|p| if p.cache_hit { "CACHE:HIT" } else { "CACHE:NEW" })
-        .unwrap_or("CACHE:--");
 
-    // Top Lyra HUD bar
-    let top_r = Rect::new(0, 0, w as u32, 116);
-    app.canvas.fill_rect(top_r, theme::BACKGROUND);
-    ui::separator(&mut app.canvas, 0, top_r.bottom() - 3, w as u32, true);
+    // Slim top paper strip
+    let top_r = Rect::new(0, 0, w as u32, 112);
+    app.canvas.fill_rect(top_r, theme::PAPER);
+    ui::ink_rule(&mut app.canvas, 0, top_r.bottom() - 2, w as u32);
 
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(28, 24, 200, 66),
-        "< LIBRARY",
-        ButtonVariant::Outline,
-        22.0,
+        Rect::new(36, 24, 168, 60),
+        "‹ Library",
+        ButtonStyle::Hairline,
+        23.0,
         Action::CloseReader,
     );
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(w - 28 - 148, 24, 148, 66),
-        "FLASH",
-        ButtonVariant::Outline,
+        Rect::new(w - 36 - 134, 24, 134, 60),
+        "Flash",
+        ButtonStyle::Hairline,
         22.0,
         Action::FullRefresh,
     );
@@ -1635,90 +1738,77 @@ fn draw_reader_hud(app: &mut EidolonApp) {
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(w - 28 - 148 - 12 - 136, 24, 136, 66),
-        "TOC",
-        ButtonVariant::Default,
+        Rect::new(w - 36 - 134 - 14 - 148, 24, 148, 60),
+        "Contents",
+        ButtonStyle::Ink,
         22.0,
         Action::OpenReaderToc,
     );
 
-    let title_x = 248;
-    let title_max = (w - 28 - 148 - 12 - 136 - 24 - title_x).max(200);
+    let title_x = 228;
+    let title_max = (w - 36 - 134 - 14 - 148 - 24 - title_x).max(200);
     app.atlas.draw_text_ellipsis_ex(
         &mut app.canvas,
         &title,
         title_x,
-        24,
+        22,
         title_max,
-        BODY_FONT,
+        SERIF,
         FontWeight::Bold,
-        29.0,
-        theme::FOREGROUND,
+        30.0,
+        theme::INK,
     );
-    let sub = format!("{chapter}  //  {cache_tag}");
     app.atlas.draw_text_ellipsis_ex(
         &mut app.canvas,
-        &sub,
+        &chapter,
         title_x,
-        64,
+        62,
         title_max,
-        UI_FONT,
-        FontWeight::Regular,
-        19.0,
-        theme::MUTED_FOREGROUND,
+        SERIF,
+        FontWeight::Italic,
+        22.0,
+        theme::SLATE,
     );
 
-    // Bottom Lyra HUD Sheet
-    let bot_h = 336u32;
+    // Slim bottom stationery controls strip
+    let bot_h = 310u32;
     let bot_r = Rect::new(0, h - bot_h as i32, w as u32, bot_h);
-    app.canvas.fill_rect(bot_r, theme::BACKGROUND);
-    app.canvas
-        .draw_hline(0, bot_r.y, w as u32, 3, theme::BORDER);
+    app.canvas.fill_rect(bot_r, theme::PAPER);
+    ui::ink_rule(&mut app.canvas, 0, bot_r.y, w as u32);
 
     let pct = (((cur_page + 1) as f32 / total_pages as f32) * 100.0).round() as u32;
-    let pg_label = format!(
-        "PAGE {:03} / {:03}  ({}%)  //  {}",
-        cur_page + 1,
-        total_pages,
-        pct,
-        if kind == ReaderKind::Manga {
-            "KCC MANGA ENGINE"
-        } else {
-            "EPUB ENGINE"
-        }
-    );
+    let pg_label = format!("Page {} of {}  ·  {}%", cur_page + 1, total_pages, pct);
     app.atlas.draw_text_ex(
         &mut app.canvas,
         &pg_label,
-        44,
+        MARGIN_X,
         bot_r.y + 26,
-        UI_FONT,
-        FontWeight::Bold,
-        23.0,
-        theme::FOREGROUND,
+        NUM,
+        FontWeight::Regular,
+        22.0,
+        theme::INK,
         TextAlign::Left,
     );
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(w - 44 - 160, bot_r.y + 18, 160, 48),
-        "HIDE HUD",
-        ButtonVariant::Outline,
-        20.0,
+        Rect::new(w - MARGIN_X - 128, bot_r.y + 18, 128, 44),
+        "Hide",
+        ButtonStyle::Quiet,
+        22.0,
         Action::CloseOverlay,
     );
 
-    // Page navigation row
-    let nav_y = bot_r.y + 84;
-    let btn_w = 136u32;
+    let nav_y = bot_r.y + 80;
+    let btn_w = 112u32;
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(44, nav_y, btn_w, 64),
-        "-10",
-        ButtonVariant::Outline,
+        Rect::new(MARGIN_X, nav_y, btn_w, 56),
+        "−10",
+        ButtonStyle::Hairline,
         22.0,
         Action::ReaderJumpDelta(-10),
     );
@@ -1726,9 +1816,9 @@ fn draw_reader_hud(app: &mut EidolonApp) {
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(44 + btn_w as i32 + 12, nav_y, btn_w, 64),
-        "< PREV",
-        ButtonVariant::Outline,
+        Rect::new(MARGIN_X + btn_w as i32 + 12, nav_y, btn_w, 56),
+        "‹ Prev",
+        ButtonStyle::Hairline,
         22.0,
         Action::PrevPage,
     );
@@ -1736,9 +1826,9 @@ fn draw_reader_hud(app: &mut EidolonApp) {
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(w - 44 - btn_w as i32, nav_y, btn_w, 64),
+        Rect::new(w - MARGIN_X - btn_w as i32, nav_y, btn_w, 56),
         "+10",
-        ButtonVariant::Outline,
+        ButtonStyle::Hairline,
         22.0,
         Action::ReaderJumpDelta(10),
     );
@@ -1746,24 +1836,28 @@ fn draw_reader_hud(app: &mut EidolonApp) {
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(w - 44 - (btn_w as i32) * 2 - 12, nav_y, btn_w, 64),
-        "NEXT >",
-        ButtonVariant::Outline,
+        Rect::new(w - MARGIN_X - (btn_w as i32) * 2 - 12, nav_y, btn_w, 56),
+        "Next ›",
+        ButtonStyle::Hairline,
         22.0,
         Action::NextPage,
     );
-    let track_x = 44 + (btn_w as i32) * 2 + 32;
-    let track_w = (w - 44 - (btn_w as i32) * 2 - 32 - track_x).max(120) as u32;
-    ui::progress(
+    let track_x = MARGIN_X + (btn_w as i32) * 2 + 32;
+    let track_w = (w - MARGIN_X - (btn_w as i32) * 2 - 32 - track_x).max(120) as u32;
+    ui::progress_thread(
         &mut app.canvas,
-        Rect::new(track_x, nav_y + 20, track_w, 24),
+        Rect::new(track_x, nav_y + 26, track_w, 4),
         (cur_page + 1) as f32 / total_pages as f32,
     );
 
-    ui::separator(&mut app.canvas, 44, nav_y + 84, (w - 88) as u32, false);
+    ui::rule(
+        &mut app.canvas,
+        MARGIN_X,
+        nav_y + 78,
+        (w - MARGIN_X * 2) as u32,
+    );
 
-    // Format-specific controls row
-    let ctrl_y = nav_y + 106;
+    let ctrl_y = nav_y + 100;
     match kind {
         ReaderKind::Text => {
             let font_sz = app.reader_prefs.font_size.round() as i32;
@@ -1772,36 +1866,40 @@ fn draw_reader_hud(app: &mut EidolonApp) {
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(44, ctrl_y, 176, 72),
-                "FONT -",
-                ButtonVariant::Outline,
-                23.0,
+                Rect::new(MARGIN_X, ctrl_y, 130, 62),
+                "A−",
+                ButtonStyle::Hairline,
+                25.0,
                 Action::ReaderFontDelta(-4),
             );
-            ui::badge(
+            app.atlas.draw_text_ex(
                 &mut app.canvas,
-                &mut app.atlas,
-                Rect::new(232, ctrl_y, 152, 72),
-                &format!("{font_sz}PX"),
-                BadgeVariant::Secondary,
+                &format!("{font_sz}pt"),
+                MARGIN_X + 196,
+                ctrl_y + 18,
+                NUM,
+                FontWeight::Regular,
+                22.0,
+                theme::SLATE,
+                TextAlign::Center,
             );
             ui::button(
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(396, ctrl_y, 176, 72),
-                "FONT +",
-                ButtonVariant::Outline,
-                23.0,
+                Rect::new(MARGIN_X + 262, ctrl_y, 130, 62),
+                "A+",
+                ButtonStyle::Hairline,
+                25.0,
                 Action::ReaderFontDelta(4),
             );
             ui::button(
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(600, ctrl_y, 260, 72),
-                &format!("MARGIN: {margin}PX"),
-                ButtonVariant::Outline,
+                Rect::new(MARGIN_X + 420, ctrl_y, 240, 62),
+                &format!("Margins: {margin}"),
+                ButtonStyle::Hairline,
                 22.0,
                 Action::ReaderCycleMargin,
             );
@@ -1809,9 +1907,9 @@ fn draw_reader_hud(app: &mut EidolonApp) {
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(w - 44 - 240, ctrl_y, 240, 72),
-                "QUICK LIGHT",
-                ButtonVariant::Default,
+                Rect::new(w - MARGIN_X - 210, ctrl_y, 210, 62),
+                "Light & Sleep",
+                ButtonStyle::Tinted,
                 22.0,
                 Action::ToggleQuickDrawer,
             );
@@ -1819,24 +1917,36 @@ fn draw_reader_hud(app: &mut EidolonApp) {
         ReaderKind::Manga => {
             let opts = app.manga_opts;
             let gap = 14;
-            let cw = ((w - 88 - gap * 4) / 5) as u32;
+            let cw = ((w - MARGIN_X * 2 - gap * 4) / 5) as u32;
             ui::button(
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(44, ctrl_y, cw, 72),
-                if opts.auto_crop { "CROP: ON" } else { "CROP: OFF" },
-                if opts.auto_crop { ButtonVariant::Default } else { ButtonVariant::Outline },
-                20.0,
+                Rect::new(MARGIN_X, ctrl_y, cw, 62),
+                if opts.auto_crop { "Crop: On" } else { "Crop: Off" },
+                if opts.auto_crop {
+                    ButtonStyle::Ink
+                } else {
+                    ButtonStyle::Hairline
+                },
+                21.0,
                 Action::MangaToggleCrop,
             );
             ui::button(
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(44 + (cw as i32 + gap), ctrl_y, cw, 72),
-                if opts.split_spreads { "SPLIT: ON" } else { "SPLIT: OFF" },
-                if opts.split_spreads { ButtonVariant::Default } else { ButtonVariant::Outline },
+                Rect::new(MARGIN_X + (cw as i32 + gap), ctrl_y, cw, 62),
+                if opts.split_spreads {
+                    "Spreads: Split"
+                } else {
+                    "Spreads: Full"
+                },
+                if opts.split_spreads {
+                    ButtonStyle::Ink
+                } else {
+                    ButtonStyle::Hairline
+                },
                 20.0,
                 Action::MangaToggleSplit,
             );
@@ -1844,30 +1954,34 @@ fn draw_reader_hud(app: &mut EidolonApp) {
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(44 + (cw as i32 + gap) * 2, ctrl_y, cw, 72),
-                if opts.rtl { "DIR: RTL" } else { "DIR: LTR" },
-                ButtonVariant::Outline,
-                20.0,
+                Rect::new(MARGIN_X + (cw as i32 + gap) * 2, ctrl_y, cw, 62),
+                if opts.rtl { "Order: RTL" } else { "Order: LTR" },
+                ButtonStyle::Hairline,
+                21.0,
                 Action::MangaToggleRtl,
             );
             ui::button(
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(44 + (cw as i32 + gap) * 3, ctrl_y, cw, 72),
-                opts.dither.label(),
-                ButtonVariant::Outline,
-                20.0,
+                Rect::new(MARGIN_X + (cw as i32 + gap) * 3, ctrl_y, cw, 62),
+                if opts.dither == eidolon_reader::DitherMode::Atkinson1Bit {
+                    "1-bit Crisp"
+                } else {
+                    "16-gray"
+                },
+                ButtonStyle::Hairline,
+                21.0,
                 Action::MangaToggleDither,
             );
             ui::button(
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(44 + (cw as i32 + gap) * 4, ctrl_y, cw, 72),
-                &format!("GAMMA {:.1}", opts.gamma),
-                ButtonVariant::Outline,
-                20.0,
+                Rect::new(MARGIN_X + (cw as i32 + gap) * 4, ctrl_y, cw, 62),
+                &format!("Gamma {:.1}", opts.gamma),
+                ButtonStyle::Hairline,
+                21.0,
                 Action::MangaGammaDelta(2),
             );
         }
@@ -1882,76 +1996,79 @@ fn draw_reader_toc(app: &mut EidolonApp) {
     let toc = session.toc();
     let cur_page = session.current_page;
 
-    let drawer = Rect::new(36, 36, 860, (h - 72) as u32);
-    ui::dialog_frame(&mut app.canvas, drawer);
+    let drawer = Rect::new(40, 40, 860, (h - 80) as u32);
+    ui::paper_sheet(&mut app.canvas, drawer);
 
+    let pad = 44;
     app.atlas.draw_text_ex(
         &mut app.canvas,
-        "TABLE OF CONTENTS",
-        drawer.x + 36,
-        drawer.y + 34,
-        UI_FONT,
+        "Contents",
+        drawer.x + pad,
+        drawer.y + 36,
+        SERIF,
         FontWeight::Bold,
-        28.0,
-        theme::FOREGROUND,
+        38.0,
+        theme::INK,
         TextAlign::Left,
     );
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(drawer.right() - 180, drawer.y + 24, 144, 56),
-        "CLOSE",
-        ButtonVariant::Default,
+        Rect::new(drawer.right() - pad - 128, drawer.y + 30, 128, 52),
+        "Close",
+        ButtonStyle::Hairline,
         22.0,
         Action::CloseOverlay,
     );
-    ui::separator(
+    ui::rule(
         &mut app.canvas,
-        drawer.x + 36,
-        drawer.y + 102,
-        drawer.w - 72,
-        true,
+        drawer.x + pad,
+        drawer.y + 106,
+        drawer.w - (pad * 2) as u32,
     );
 
+    let active_idx = toc.iter().rposition(|e| cur_page >= e.start_page);
     let mut y = drawer.y + 124;
-    for entry in toc.iter().take(16) {
-        let row = Rect::new(drawer.x + 36, y, drawer.w - 72, 86);
-        let active = cur_page >= entry.start_page;
-        ui::card(
-            &mut app.canvas,
-            row,
-            if active { theme::MUTED } else { theme::CARD },
-            theme::BORDER,
-            2,
-        );
+    for (idx, entry) in toc.iter().take(16).enumerate() {
+        let row = Rect::new(drawer.x + pad, y, drawer.w - (pad * 2) as u32, 86);
+        let active = active_idx == Some(idx);
+        if active {
+            app.canvas
+                .fill_rect(Rect::new(row.x, row.y + 36, 6, 6), theme::INK);
+        }
         app.atlas.draw_text_ellipsis_ex(
             &mut app.canvas,
             &entry.title,
-            row.x + 24,
-            row.y + 26,
-            row.w as i32 - 164,
-            BODY_FONT,
-            FontWeight::Bold,
-            27.0,
-            theme::FOREGROUND,
+            row.x + 22,
+            row.y + 24,
+            row.w as i32 - 140,
+            SERIF,
+            if active {
+                FontWeight::Bold
+            } else {
+                FontWeight::Regular
+            },
+            28.0,
+            theme::INK,
         );
-        let pg = format!("P.{:03}", entry.start_page + 1);
+        let pg = format!("{}", entry.start_page + 1);
         app.atlas.draw_text_ex(
             &mut app.canvas,
             &pg,
-            row.right() - 24,
-            row.y + 30,
-            UI_FONT,
-            FontWeight::Bold,
-            22.0,
-            theme::MUTED_FOREGROUND,
+            row.right(),
+            row.y + 28,
+            NUM,
+            FontWeight::Regular,
+            21.0,
+            theme::SLATE,
             TextAlign::Right,
         );
+        ui::rule(&mut app.canvas, row.x, row.bottom() - 1, row.w);
         app.hits.push(HitTarget {
             rect: row,
             action: Action::JumpToPage(entry.start_page),
         });
-        y += 98;
+        y += 88;
     }
 }

@@ -1,0 +1,115 @@
+//! Persistent user settings saved to `/mnt/onboard/.adds/eidolon/settings.json`.
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::Result;
+use eidolon_reader::{DitherMode, MangaOptions, ReaderPrefs};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserSettings {
+    pub font_size: f32,
+    pub margin_x: i32,
+    pub manga_auto_crop: bool,
+    pub manga_split_spreads: bool,
+    pub manga_rtl: bool,
+    pub manga_gamma: f32,
+    pub manga_atkinson: bool,
+    /// Idle minutes before rendering the book-cover sleep screen & suspending (0 = Off).
+    pub auto_sleep_mins: u16,
+    pub list_view: bool,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            font_size: 38.0,
+            margin_x: 112,
+            manga_auto_crop: true,
+            manga_split_spreads: true,
+            manga_rtl: true,
+            manga_gamma: 1.6,
+            manga_atkinson: false,
+            auto_sleep_mins: 10,
+            list_view: false,
+        }
+    }
+}
+
+impl UserSettings {
+    pub fn load_or_default(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        fs::write(path, json)?;
+        Ok(())
+    }
+
+    pub fn reader_prefs(&self) -> ReaderPrefs {
+        ReaderPrefs {
+            font_size: self.font_size.clamp(24.0, 56.0),
+            margin_x: self.margin_x.clamp(64, 152),
+            ..ReaderPrefs::default()
+        }
+    }
+
+    pub fn manga_options(&self) -> MangaOptions {
+        MangaOptions {
+            auto_crop: self.manga_auto_crop,
+            split_spreads: self.manga_split_spreads,
+            rtl: self.manga_rtl,
+            gamma: self.manga_gamma.clamp(0.8, 2.4),
+            dither: if self.manga_atkinson {
+                DitherMode::Atkinson1Bit
+            } else {
+                DitherMode::FloydSteinberg4Bit
+            },
+        }
+    }
+
+    pub fn cycle_auto_sleep(&mut self) {
+        self.auto_sleep_mins = match self.auto_sleep_mins {
+            5 => 10,
+            10 => 15,
+            15 => 30,
+            30 => 0,
+            _ => 5,
+        };
+    }
+
+    pub fn auto_sleep_label(&self) -> String {
+        if self.auto_sleep_mins == 0 {
+            "Off".to_string()
+        } else {
+            format!("{} min", self.auto_sleep_mins)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_json() {
+        let tmp = std::env::temp_dir().join(format!("eidolon_settings_{}.json", std::process::id()));
+        let mut s = UserSettings::default();
+        s.font_size = 42.0;
+        s.auto_sleep_mins = 15;
+        s.manga_atkinson = true;
+        s.save(&tmp).unwrap();
+
+        let loaded = UserSettings::load_or_default(&tmp);
+        assert_eq!(loaded, s);
+        let _ = fs::remove_file(&tmp);
+    }
+}

@@ -1,9 +1,11 @@
-//! Core Eidolon UI shell powered by the shadcn **Lyra** e-ink design system:
-//! Home Library (Grid & List), Quick Controls Sheet, Search Keyboard, Book
-//! Detail Dialog, Phase 3/4 workspaces, and the Phase 0 Kobo Sage Hardware Bench.
+//! Core Eidolon UI built on a calm Paper & Ink editorial stationery system:
+//! Library Bookshelf & Index, Fine-Press EPUB/Manga Reader, Graph-Paper Stylus
+//! Notes Studio, Catalogs Ledger, Book-Cover Sleep Screen, and Hardware Tools.
 
 pub mod components;
 pub mod render;
+pub mod settings;
 pub mod state;
 
+pub use settings::UserSettings;
 pub use state::{Action, AppSignal, EidolonApp, LibraryViewMode, Overlay, Screen};

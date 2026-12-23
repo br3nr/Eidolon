@@ -17,6 +17,7 @@ use eidolon_notes::{export_page_svg, Notebook, NotesDb, PageTemplate, PenTool, S
 use eidolon_reader::{BookSession, MangaOptions, PageRender, ReaderKind, ReaderPrefs};
 
 use crate::render;
+use crate::settings::UserSettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -25,6 +26,7 @@ pub enum Screen {
     Addons,
     Bench,
     Reader,
+    Sleep,
 }
 
 impl Screen {
@@ -34,9 +36,10 @@ impl Screen {
         match self {
             Self::Library => "Library",
             Self::Notes => "Notes",
-            Self::Addons => "Addons",
-            Self::Bench => "Hardware Bench",
+            Self::Addons => "Catalogs",
+            Self::Bench => "Tools",
             Self::Reader => "Reader",
+            Self::Sleep => "Resting",
         }
     }
 }
@@ -90,6 +93,7 @@ pub enum Action {
     AdjustWarmth(i8),
     SetWarmth(u8),
     ToggleWifi,
+    CycleAutoSleep,
     FullRefresh,
     Sleep,
     ExitToNickel,
@@ -145,7 +149,11 @@ pub struct EidolonApp {
     pub input_probe: Vec<String>,
     pub last_refresh: Option<RefreshReport>,
     pub last_event_text: String,
+    pub last_touch_pos: Option<(i32, i32)>,
     pub scanning: bool,
+    pub settings: UserSettings,
+    settings_path: Option<PathBuf>,
+    sleep_return_screen: Screen,
     pub reader: Option<BookSession>,
     pub reader_page: Option<PageRender>,
     pub reader_prefs: ReaderPrefs,
@@ -211,8 +219,12 @@ impl EidolonApp {
             system_status,
             input_probe,
             last_refresh: None,
-            last_event_text: "Ready — tap UI, press page buttons, or draw with stylus".to_string(),
+            last_event_text: "Ready — tap screen, press page buttons, or write with stylus".to_string(),
+            last_touch_pos: None,
             scanning: false,
+            settings: UserSettings::default(),
+            settings_path: None,
+            sleep_return_screen: Screen::Library,
             reader: None,
             reader_page: None,
             reader_prefs: ReaderPrefs::default(),
@@ -284,10 +296,78 @@ impl EidolonApp {
         Ok(())
     }
 
+    /// Attach persistent settings (`settings.json`) and apply them immediately.
+    pub fn attach_settings(&mut self, path: PathBuf) {
+        let loaded = UserSettings::load_or_default(&path);
+        self.reader_prefs = loaded.reader_prefs();
+        self.manga_opts = loaded.manga_options();
+        self.view_mode = if loaded.list_view {
+            LibraryViewMode::List
+        } else {
+            LibraryViewMode::Grid
+        };
+        self.settings = loaded;
+        self.settings_path = Some(path);
+    }
+
+    fn save_settings(&mut self) {
+        self.settings.font_size = self.reader_prefs.font_size;
+        self.settings.margin_x = self.reader_prefs.margin_x;
+        self.settings.manga_auto_crop = self.manga_opts.auto_crop;
+        self.settings.manga_split_spreads = self.manga_opts.split_spreads;
+        self.settings.manga_rtl = self.manga_opts.rtl;
+        self.settings.manga_gamma = self.manga_opts.gamma;
+        self.settings.manga_atkinson =
+            self.manga_opts.dither == eidolon_reader::DitherMode::Atkinson1Bit;
+        self.settings.list_view = self.view_mode == LibraryViewMode::List;
+        if let Some(ref path) = self.settings_path {
+            let _ = self.settings.save(path);
+        }
+    }
+
+    /// Return the book to showcase on the Sleep Screen (active reader book or most recent book).
+    pub fn sleep_cover_book(&self) -> Option<BookRecord> {
+        if let Some(ref session) = self.reader {
+            if let Some(found) = self.books.iter().find(|b| b.id == session.book_id) {
+                return Some(found.clone());
+            }
+        }
+        self.books.first().cloned()
+    }
+
+    /// Render the book-cover sleep screen, flush with a clean GC16 pass, suspend
+    /// the device, and seamlessly restore the prior screen upon wake.
+    pub fn enter_sleep(
+        &mut self,
+        display: &mut dyn Display,
+        sys: &mut dyn SystemControl,
+    ) -> Result<()> {
+        if self.screen != Screen::Sleep {
+            self.sleep_return_screen = self.screen;
+        }
+        self.overlay = Overlay::None;
+        self.screen = Screen::Sleep;
+        self.force_redraw(RefreshMode::FullClear);
+        self.render_and_flush(display)?;
+
+        // Blocks on real Kobo hardware until power button / cover wake; returns immediately in sim.
+        sys.request_sleep()?;
+
+        // On real Linux Kobo hardware, waking returns directly to the previous screen.
+        #[cfg(target_os = "linux")]
+        {
+            self.screen = self.sleep_return_screen;
+            self.system_status = sys.status();
+            self.force_redraw(RefreshMode::FullClear);
+            self.render_and_flush(display)?;
+        }
+        Ok(())
+    }
+
     pub fn items_per_page(&self) -> usize {
         match self.view_mode {
             LibraryViewMode::Grid => 6,
-            LibraryViewMode::List => 9,
+            LibraryViewMode::List => 10,
         }
     }
 
@@ -341,19 +421,31 @@ impl EidolonApp {
         sys: &mut dyn SystemControl,
     ) -> Result<AppSignal> {
         self.system_status = sys.status();
+        if self.screen == Screen::Sleep {
+            match event {
+                InputEvent::Quit => return Ok(AppSignal::ExitToNickel),
+                InputEvent::ButtonDown(_) | InputEvent::Touch { phase: TouchPhase::Up, .. } => {
+                    self.screen = self.sleep_return_screen;
+                    self.force_redraw(RefreshMode::FullClear);
+                }
+                _ => {}
+            }
+            return Ok(AppSignal::Continue);
+        }
         match event {
             InputEvent::Quit => return Ok(AppSignal::ExitToNickel),
             InputEvent::ButtonDown(btn) => {
-                self.last_event_text = format!("ButtonDown({btn:?})");
+                self.last_event_text = format!("Button: {btn:?}");
                 return self.handle_button(btn, db, display, sys);
             }
             InputEvent::ButtonUp(btn) => {
-                self.last_event_text = format!("ButtonUp({btn:?})");
+                self.last_event_text = format!("Button released: {btn:?}");
             }
             InputEvent::Stylus(st) => {
+                self.last_touch_pos = Some((st.x, st.y));
                 self.last_event_text = format!(
-                    "Stylus {:?} ({}, {}) p={} side={} eraser={}",
-                    st.phase, st.x, st.y, st.pressure, st.side_button, st.eraser
+                    "Stylus {:?} ({}, {})  pressure {}",
+                    st.phase, st.x, st.y, st.pressure
                 );
                 if self.overlay == Overlay::None
                     && matches!(self.screen, Screen::Bench | Screen::Notes)
@@ -370,7 +462,8 @@ impl EidolonApp {
                 }
             }
             InputEvent::Touch { x, y, phase } => {
-                self.last_event_text = format!("Touch {:?} ({x}, {y})", phase);
+                self.last_touch_pos = Some((x, y));
+                self.last_event_text = format!("Touch {:?} at ({x}, {y})", phase);
                 if self.overlay == Overlay::None
                     && matches!(self.screen, Screen::Bench | Screen::Notes)
                     && self.sketch_rect.contains(x, y)
@@ -499,6 +592,12 @@ impl EidolonApp {
                             tool: self.active_stroke_tool,
                             points: pts,
                         });
+                        // Partially refresh only the 40px status strip (zero flash on graph paper).
+                        let footer_r = crate::render::draw_notes_footer(self);
+                        self.canvas.mark_dirty(footer_r, RefreshMode::FastDu);
+                        if let Some(r) = self.canvas.flush(display)? {
+                            self.last_refresh = Some(r);
+                        }
                     }
                 }
             }
@@ -577,6 +676,7 @@ impl EidolonApp {
                     LibraryViewMode::List => LibraryViewMode::Grid,
                 };
                 self.page = 0;
+                self.save_settings();
                 self.force_redraw(RefreshMode::PartialGray);
             }
             Action::OpenSearch => {
@@ -690,6 +790,7 @@ impl EidolonApp {
             Action::ReaderFontDelta(delta) => {
                 let next = (self.reader_prefs.font_size + f32::from(delta)).clamp(24.0, 56.0);
                 self.reader_prefs.font_size = next;
+                self.save_settings();
                 if let Some(ref mut session) = self.reader {
                     session.update_text_prefs(self.reader_prefs, &mut self.atlas);
                     self.reader_page = Some(session.render_current_page(&mut self.atlas)?);
@@ -699,10 +800,11 @@ impl EidolonApp {
             }
             Action::ReaderCycleMargin => {
                 self.reader_prefs.margin_x = match self.reader_prefs.margin_x {
-                    64 => 96,
-                    96 => 136,
-                    _ => 64,
+                    72 => 112,
+                    112 => 148,
+                    _ => 72,
                 };
+                self.save_settings();
                 if let Some(ref mut session) = self.reader {
                     session.update_text_prefs(self.reader_prefs, &mut self.atlas);
                     self.reader_page = Some(session.render_current_page(&mut self.atlas)?);
@@ -712,23 +814,28 @@ impl EidolonApp {
             }
             Action::MangaToggleCrop => {
                 self.manga_opts.auto_crop = !self.manga_opts.auto_crop;
+                self.save_settings();
                 self.refresh_manga_session(db)?;
             }
             Action::MangaToggleSplit => {
                 self.manga_opts.split_spreads = !self.manga_opts.split_spreads;
+                self.save_settings();
                 self.refresh_manga_session(db)?;
             }
             Action::MangaToggleRtl => {
                 self.manga_opts.rtl = !self.manga_opts.rtl;
+                self.save_settings();
                 self.refresh_manga_session(db)?;
             }
             Action::MangaToggleDither => {
                 self.manga_opts.dither = self.manga_opts.dither.toggle();
+                self.save_settings();
                 self.refresh_manga_session(db)?;
             }
             Action::MangaGammaDelta(delta) => {
                 self.manga_opts.gamma =
                     (self.manga_opts.gamma + (f32::from(delta) * 0.1)).clamp(0.8, 2.4);
+                self.save_settings();
                 self.refresh_manga_session(db)?;
             }
             Action::AdjustBrightness(delta) => {
@@ -761,14 +868,18 @@ impl EidolonApp {
                 self.system_status = sys.status();
                 self.force_redraw(RefreshMode::FastDu);
             }
+            Action::CycleAutoSleep => {
+                self.settings.cycle_auto_sleep();
+                self.save_settings();
+                self.force_redraw(RefreshMode::FastDu);
+            }
             Action::FullRefresh => {
                 self.overlay = Overlay::None;
                 self.force_redraw(RefreshMode::FullClear);
             }
             Action::Sleep => {
-                sys.request_sleep()?;
-                self.last_event_text = "Sleep requested".to_string();
-                self.force_redraw(RefreshMode::FastDu);
+                self.enter_sleep(display, sys)?;
+                self.last_event_text = "Resting".to_string();
             }
             Action::ExitToNickel => {
                 return Ok(AppSignal::ExitToNickel);
