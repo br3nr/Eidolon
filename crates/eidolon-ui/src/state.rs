@@ -68,6 +68,7 @@ pub enum Overlay {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    Noop,
     SwitchScreen(Screen),
     ToggleQuickDrawer,
     CloseOverlay,
@@ -780,6 +781,7 @@ impl EidolonApp {
         sys: &mut dyn SystemControl,
     ) -> Result<AppSignal> {
         match action {
+            Action::Noop => {}
             Action::SwitchScreen(s) => {
                 self.screen = s;
                 self.overlay = Overlay::None;

@@ -45,7 +45,24 @@ pub fn render_app(app: &mut EidolonApp, mode: RefreshMode) {
         }
     }
 
-    match app.overlay.clone() {
+    let overlay = app.overlay.clone();
+    // Modal overlays clear underlying screen hit targets so taps inside or outside
+    // a popup can NEVER click through to items behind it. (Search keeps the filtered
+    // Library results above the keyboard clickable while shielding the keyboard rect.)
+    if !matches!(overlay, Overlay::None | Overlay::Search) {
+        app.hits.clear();
+        let backdrop_action = if overlay == Overlay::UsbPrompt {
+            Action::DismissUsbPrompt
+        } else {
+            Action::CloseOverlay
+        };
+        app.hits.push(HitTarget {
+            rect: Rect::new(0, 0, w as u32, h as u32),
+            action: backdrop_action,
+        });
+    }
+
+    match overlay {
         Overlay::None => {}
         Overlay::QuickDrawer => draw_controls_sheet(app),
         Overlay::BookDetail(idx) => draw_book_detail(app, idx),
@@ -574,6 +591,10 @@ fn draw_controls_sheet(app: &mut EidolonApp) {
     let w = app.canvas.width() as i32;
     let sheet = Rect::new(MARGIN_X, HEADER_H + 14, (w - MARGIN_X * 2) as u32, 690);
     ui::paper_sheet(&mut app.canvas, sheet);
+    app.hits.push(HitTarget {
+        rect: sheet,
+        action: Action::Noop,
+    });
 
     let pad = 44;
     app.atlas.draw_text_ex(
@@ -783,6 +804,10 @@ fn draw_book_detail(app: &mut EidolonApp, idx: usize) {
     let h = app.canvas.height() as i32;
     let modal = Rect::new(136, 400, (w - 272) as u32, (h - 860).min(860) as u32);
     ui::paper_sheet(&mut app.canvas, modal);
+    app.hits.push(HitTarget {
+        rect: modal,
+        action: Action::Noop,
+    });
 
     let pad = 48;
     let cover_r = Rect::new(modal.x + pad, modal.y + pad, 340, 490);
@@ -908,6 +933,10 @@ fn draw_search_sheet(app: &mut EidolonApp) {
         .fill_rect(Rect::new(0, h - 756, w as u32, 756), theme::PAPER);
     let sheet = Rect::new(36, h - 736, (w - 72) as u32, 704);
     ui::paper_sheet(&mut app.canvas, sheet);
+    app.hits.push(HitTarget {
+        rect: Rect::new(0, h - 756, w as u32, 756),
+        action: Action::Noop,
+    });
 
     let input_r = Rect::new(sheet.x + 36, sheet.y + 30, sheet.w - 364, 68);
     app.canvas.fill_rect(input_r, theme::PAPER_TINT);
@@ -1783,6 +1812,10 @@ fn draw_reader_hud(app: &mut EidolonApp) {
     let top_r = Rect::new(0, 0, w as u32, 112);
     app.canvas.fill_rect(top_r, theme::PAPER);
     ui::ink_rule(&mut app.canvas, 0, top_r.bottom() - 2, w as u32);
+    app.hits.push(HitTarget {
+        rect: top_r,
+        action: Action::Noop,
+    });
 
     ui::button(
         &mut app.canvas,
@@ -1863,6 +1896,10 @@ fn draw_reader_hud(app: &mut EidolonApp) {
     let bot_h = 310u32;
     let bot_r = Rect::new(0, h - bot_h as i32, w as u32, bot_h);
     app.canvas.fill_rect(bot_r, theme::PAPER);
+    app.hits.push(HitTarget {
+        rect: bot_r,
+        action: Action::Noop,
+    });
     ui::ink_rule(&mut app.canvas, 0, bot_r.y, w as u32);
 
     let pct = (((cur_page + 1) as f32 / total_pages as f32) * 100.0).round() as u32;
@@ -2118,6 +2155,10 @@ fn draw_reader_toc(app: &mut EidolonApp) {
 
     let drawer = Rect::new(40, 40, 860, (h - 80) as u32);
     ui::paper_sheet(&mut app.canvas, drawer);
+    app.hits.push(HitTarget {
+        rect: drawer,
+        action: Action::Noop,
+    });
 
     let pad = 44;
     app.atlas.draw_text_ex(
@@ -2292,6 +2333,10 @@ fn draw_notebook_picker(app: &mut EidolonApp) {
     let sheet_h = (250 + visible * 88).min(1100) as u32;
     let sheet = Rect::new(180, 260, (w - 360) as u32, sheet_h);
     ui::paper_sheet(&mut app.canvas, sheet);
+    app.hits.push(HitTarget {
+        rect: sheet,
+        action: Action::Noop,
+    });
 
     let pad = 44;
     app.atlas.draw_text_ex(
@@ -2390,6 +2435,10 @@ fn draw_usb_prompt(app: &mut EidolonApp) {
         sheet_h,
     );
     ui::paper_sheet(&mut app.canvas, sheet);
+    app.hits.push(HitTarget {
+        rect: sheet,
+        action: Action::Noop,
+    });
 
     let pad = 52;
     app.atlas.draw_text_ex(

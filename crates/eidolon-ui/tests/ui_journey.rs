@@ -353,3 +353,47 @@ fn usb_plugin_triggers_prompt_and_connect_signals_usb_mode() {
     assert_eq!(sig, AppSignal::EnterUsbMode);
     assert_eq!(app.screen, Screen::UsbConnected);
 }
+
+#[test]
+fn modal_popups_absorb_taps_and_never_click_through() {
+    let (mut app, db, mut display, mut sys) = setup();
+    app.render_and_flush(&mut display).unwrap();
+
+    // Open Device Controls over the Library book grid
+    app.apply_action(Action::ToggleQuickDrawer, &db, &mut display, &mut sys)
+        .unwrap();
+    app.render_and_flush(&mut display).unwrap();
+    assert_eq!(app.overlay, Overlay::QuickDrawer);
+
+    // Tap blank paper INSIDE the Controls sheet (right over where Book 0 lives underneath)
+    app.handle_event(
+        InputEvent::Touch {
+            x: 300,
+            y: 500,
+            phase: TouchPhase::Up,
+        },
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    // Must stay on QuickDrawer and NOT open Book 0 behind it!
+    assert_eq!(app.overlay, Overlay::QuickDrawer);
+    assert_eq!(app.screen, Screen::Library);
+
+    // Tap OUTSIDE the Controls sheet (over Book 3 on the lower half)
+    app.handle_event(
+        InputEvent::Touch {
+            x: 260,
+            y: 1300,
+            phase: TouchPhase::Up,
+        },
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    // Must cleanly dismiss QuickDrawer without opening Book 3 underneath!
+    assert_eq!(app.overlay, Overlay::None);
+    assert_eq!(app.screen, Screen::Library);
+}
