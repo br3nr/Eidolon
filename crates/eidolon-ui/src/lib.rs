@@ -1,7 +1,8 @@
-//! Core Eidolon UI shell: Home Library (Grid & List), Quick Controls Drawer,
-//! Search Keyboard, Book Detail Sheet, Phase 3/4 Previews, and the Phase 0
-//! Kobo Sage Hardware Probe & E-Ink Refresh Benchmark.
+//! Core Eidolon UI shell powered by the shadcn **Lyra** e-ink design system:
+//! Home Library (Grid & List), Quick Controls Sheet, Search Keyboard, Book
+//! Detail Dialog, Phase 3/4 workspaces, and the Phase 0 Kobo Sage Hardware Bench.
 
+pub mod components;
 pub mod render;
 pub mod state;
 
