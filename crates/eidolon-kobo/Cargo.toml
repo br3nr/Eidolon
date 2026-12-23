@@ -1,0 +1,13 @@
+[package]
+name = "eidolon-kobo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow.workspace = true
+eidolon-hal = { path = "../eidolon-hal" }
+libc.workspace = true
+
+[build-dependencies]
+cc.workspace = true
