@@ -261,6 +261,7 @@ dependencies = [
  "eidolon-notes",
  "eidolon-reader",
  "eidolon-sim",
+ "libc",
  "serde",
  "serde_json",
 ]

@@ -128,6 +128,14 @@ pub struct BookmarkRecord {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReadingStats {
+    pub today_pages: u32,
+    pub today_secs: u64,
+    /// Measured average seconds per page (0.0 if not enough data yet).
+    pub avg_secs_per_page: f32,
+}
+
 pub struct LibraryDb {
     conn: Connection,
 }
@@ -181,7 +189,14 @@ impl LibraryDb {
                  created_at INTEGER NOT NULL DEFAULT 0,
                  UNIQUE(book_id, page)
              );
-             CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_id, page ASC);",
+             CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_id, page ASC);
+             CREATE TABLE IF NOT EXISTS reading_log (
+                 book_id      INTEGER NOT NULL,
+                 day_key      INTEGER NOT NULL,
+                 pages        INTEGER NOT NULL DEFAULT 0,
+                 elapsed_secs INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (book_id, day_key)
+             );",
         )?;
         Ok(())
     }
@@ -302,6 +317,56 @@ impl LibraryDb {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Record a completed page turn into today's reading ledger. Clamps idle pauses
+    /// above 3 minutes so stepping away never skews reading-time estimates.
+    pub fn record_reading_turn(&self, book_id: i64, elapsed_secs: u64) -> Result<()> {
+        let day_key = current_day_key();
+        let clamped = elapsed_secs.clamp(2, 180) as i64;
+        self.conn.execute(
+            "INSERT INTO reading_log (book_id, day_key, pages, elapsed_secs)
+             VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT(book_id, day_key) DO UPDATE SET
+                 pages = pages + 1,
+                 elapsed_secs = elapsed_secs + excluded.elapsed_secs",
+            params![book_id, day_key, clamped],
+        )?;
+        Ok(())
+    }
+
+    /// Query today's total reading pages/time and measured seconds-per-page pace.
+    pub fn reading_stats_today(&self, book_id: Option<i64>) -> Result<ReadingStats> {
+        let day_key = current_day_key();
+        let (today_pages, today_secs): (i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(pages), 0), COALESCE(SUM(elapsed_secs), 0)
+             FROM reading_log WHERE day_key = ?1",
+            params![day_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        let (pace_pages, pace_secs): (i64, i64) = if let Some(bid) = book_id {
+            self.conn.query_row(
+                "SELECT COALESCE(SUM(pages), 0), COALESCE(SUM(elapsed_secs), 0)
+                 FROM reading_log WHERE book_id = ?1",
+                params![bid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        } else {
+            (today_pages, today_secs)
+        };
+
+        let avg = if pace_pages >= 2 && pace_secs > 0 {
+            pace_secs as f32 / pace_pages as f32
+        } else {
+            0.0
+        };
+
+        Ok(ReadingStats {
+            today_pages: today_pages.max(0) as u32,
+            today_secs: today_secs.max(0) as u64,
+            avg_secs_per_page: avg,
+        })
     }
 
     pub fn count(&self) -> Result<usize> {
@@ -474,4 +539,28 @@ mod tests {
         assert!(!db.toggle_bookmark(book_id, 12, "Chapter I").unwrap());
         assert_eq!(db.list_bookmarks(book_id).unwrap().len(), 1);
     }
+
+    #[test]
+    fn reading_stats_tracks_pace_and_today_totals() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.seed_demo_books().unwrap();
+        let books = db.list(&LibraryFilter::default()).unwrap();
+        let book_id = books[0].id;
+
+        db.record_reading_turn(book_id, 30).unwrap();
+        db.record_reading_turn(book_id, 50).unwrap();
+        db.record_reading_turn(book_id, 9999).unwrap(); // clamped to 180s
+
+        let st = db.reading_stats_today(Some(book_id)).unwrap();
+        assert_eq!(st.today_pages, 3);
+        assert_eq!(st.today_secs, 30 + 50 + 180);
+        assert!((st.avg_secs_per_page - (260.0 / 3.0)).abs() < 0.1);
+    }
+}
+
+fn current_day_key() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0)
 }

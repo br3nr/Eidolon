@@ -30,11 +30,119 @@ fn http_agent() -> ureq::Agent {
 /// Fetch a provider's catalog (supports both OPDS 1.2 Atom XML and Eidolon's
 /// Stremio-style `manifest.json` HTTP JSON protocol).
 pub fn fetch_provider_catalog(provider: &AddonProvider) -> Result<CatalogBrowseResult> {
+    fetch_provider_catalog_with_query(provider, None)
+}
+
+/// Fetch a provider's catalog with an optional live search query (`?q=...`).
+pub fn fetch_provider_catalog_with_query(
+    provider: &AddonProvider,
+    query: Option<&str>,
+) -> Result<CatalogBrowseResult> {
     let agent = http_agent();
+    let trimmed = query.map(str::trim).filter(|q| !q.is_empty());
     match provider.kind {
-        AddonKind::Opds => fetch_opds_url(&agent, &provider.url),
-        AddonKind::Manifest => fetch_manifest_catalog(&agent, &provider.url),
+        AddonKind::Opds => {
+            let url = if let Some(q) = trimmed {
+                append_query_param(&provider.url, "q", q)
+            } else {
+                provider.url.clone()
+            };
+            fetch_opds_url(&agent, &url)
+        }
+        AddonKind::Manifest => fetch_manifest_catalog(&agent, &provider.url, trimmed),
     }
+}
+
+/// Drill into an OPDS sub-feed (`nav_url`) OR a multi-volume JSON `DownloadResponse` /
+/// `CatalogResponse` endpoint so users can pick a single volume from a series pack.
+pub fn fetch_sub_catalog(url: &str, fallback_title: &str) -> Result<CatalogBrowseResult> {
+    let agent = http_agent();
+    let body = agent
+        .get(url)
+        .call()
+        .with_context(|| format!("GET failed for {url}"))?
+        .into_string()?;
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('{') {
+        if let Ok(dl) = serde_json::from_str::<DownloadResponse>(trimmed) {
+            let items = dl
+                .files
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| CatalogItem {
+                    id: format!("vol-{i}"),
+                    title: if f.filename.is_empty() {
+                        format!("Volume {:02}", i + 1)
+                    } else {
+                        f.filename
+                    },
+                    author: fallback_title.to_string(),
+                    format: f.format.to_ascii_uppercase(),
+                    summary: format!("Direct {} volume download", f.format.to_ascii_uppercase()),
+                    download_url: Some(resolve_url(url, &f.url)),
+                    nav_url: None,
+                })
+                .collect();
+            return Ok(CatalogBrowseResult {
+                feed_title: fallback_title.to_string(),
+                items,
+            });
+        }
+        if let Ok(cat) = serde_json::from_str::<CatalogResponse>(trimmed) {
+            let items = cat
+                .metas
+                .into_iter()
+                .map(|m| CatalogItem {
+                    id: m.id,
+                    title: m.title,
+                    author: m.author,
+                    format: m.format.to_ascii_uppercase(),
+                    summary: m.description,
+                    download_url: m.download_url.map(|u| resolve_url(url, &u)),
+                    nav_url: None,
+                })
+                .collect();
+            return Ok(CatalogBrowseResult {
+                feed_title: fallback_title.to_string(),
+                items,
+            });
+        }
+    }
+    let feed = parse_opds_feed(&body, url)?;
+    let items = feed
+        .entries
+        .into_iter()
+        .map(|e| CatalogItem {
+            id: e.id,
+            title: e.title,
+            author: e.author,
+            format: e.format,
+            summary: e.summary,
+            download_url: e.download_url,
+            nav_url: e.nav_url,
+        })
+        .collect();
+    Ok(CatalogBrowseResult {
+        feed_title: if feed.title.is_empty() {
+            fallback_title.to_string()
+        } else {
+            feed.title
+        },
+        items,
+    })
+}
+
+fn append_query_param(url: &str, key: &str, value: &str) -> String {
+    let encoded: String = value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            b' ' => "+".to_string(),
+            _ => format!("%{:02X}", b),
+        })
+        .collect();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}{key}={encoded}")
 }
 
 pub fn fetch_opds_url(agent: &ureq::Agent, url: &str) -> Result<CatalogBrowseResult> {
@@ -67,7 +175,11 @@ pub fn fetch_opds_url(agent: &ureq::Agent, url: &str) -> Result<CatalogBrowseRes
     })
 }
 
-fn fetch_manifest_catalog(agent: &ureq::Agent, manifest_url: &str) -> Result<CatalogBrowseResult> {
+fn fetch_manifest_catalog(
+    agent: &ureq::Agent,
+    manifest_url: &str,
+    query: Option<&str>,
+) -> Result<CatalogBrowseResult> {
     let manifest: AddonManifest = agent
         .get(manifest_url)
         .call()
@@ -82,7 +194,12 @@ fn fetch_manifest_catalog(agent: &ureq::Agent, manifest_url: &str) -> Result<Cat
         });
     };
 
-    let cat_url = format!("{base}/catalog/{}/{}.json", first_cat.kind, first_cat.id);
+    let base_cat_url = format!("{base}/catalog/{}/{}.json", first_cat.kind, first_cat.id);
+    let cat_url = if let Some(q) = query {
+        append_query_param(&base_cat_url, "q", q)
+    } else {
+        base_cat_url
+    };
     let cat_resp: CatalogResponse = agent
         .get(&cat_url)
         .call()
@@ -91,18 +208,30 @@ fn fetch_manifest_catalog(agent: &ureq::Agent, manifest_url: &str) -> Result<Cat
 
     let mut items = Vec::with_capacity(cat_resp.metas.len());
     for m in cat_resp.metas {
+        let mut nav_url = None;
         let dl_url = match m.download_url {
             Some(u) => Some(resolve_url(&cat_url, &u)),
             None => {
-                // Fall back to `/download/<type>/<id>.json` if item did not inline download_url
+                // Fall back to `/download/<type>/<id>.json`; if multiple volumes are returned,
+                // expose `nav_url` so the user can pick a single volume cleanly!
                 let dl_endpoint = format!("{base}/download/{}/{}.json", first_cat.kind, m.id);
-                agent
+                match agent
                     .get(&dl_endpoint)
                     .call()
                     .ok()
                     .and_then(|r| r.into_json::<DownloadResponse>().ok())
-                    .and_then(|d| d.files.into_iter().next())
-                    .map(|f| resolve_url(&dl_endpoint, &f.url))
+                {
+                    Some(d) if d.files.len() > 1 => {
+                        nav_url = Some(dl_endpoint);
+                        None
+                    }
+                    Some(d) => d
+                        .files
+                        .into_iter()
+                        .next()
+                        .map(|f| resolve_url(&dl_endpoint, &f.url)),
+                    None => None,
+                }
             }
         };
         items.push(CatalogItem {
@@ -116,7 +245,7 @@ fn fetch_manifest_catalog(agent: &ureq::Agent, manifest_url: &str) -> Result<Cat
             format: m.format.to_ascii_uppercase(),
             summary: m.description,
             download_url: dl_url,
-            nav_url: None,
+            nav_url,
         });
     }
 

@@ -123,19 +123,20 @@ fn draw_folio_header(app: &mut EidolonApp) {
 
     let bat_x = ctrl_r.x - 16;
     app.canvas.draw_vline(bat_x, 38, 34, 1, theme::HAIRLINE);
-    let bat_label = format!(
-        "{}%{}",
+    let clock = local_time_hhmm();
+    let status_label = format!(
+        "{clock}  ·  {}%{}",
         app.system_status.battery_percent,
         if app.system_status.charging { "+" } else { "" }
     );
     app.atlas.draw_text_ex(
         &mut app.canvas,
-        &bat_label,
+        &status_label,
         bat_x - 18,
         44,
         NUM,
         FontWeight::Regular,
-        21.0,
+        20.0,
         theme::SLATE,
         TextAlign::Right,
     );
@@ -148,7 +149,7 @@ fn draw_folio_header(app: &mut EidolonApp) {
         (Screen::Bench, 102),
     ];
     let total_nav_w: i32 = nav_items.iter().map(|(_, nw)| *nw).sum::<i32>() + 3 * 16;
-    let mut nx = (bat_x - 108 - total_nav_w).max(MARGIN_X + 260);
+    let mut nx = (bat_x - 210 - total_nav_w).max(MARGIN_X + 230);
     for (screen, nw) in nav_items {
         let r = Rect::new(nx, 24, nw as u32, 62);
         ui::nav_item(
@@ -660,8 +661,8 @@ fn draw_controls_sheet(app: &mut EidolonApp) {
     );
 
     let row1_y = sheet.y + 422;
-    let gap = 20;
-    let bw = ((sheet.w as i32 - pad * 2 - gap * 3) / 4) as u32;
+    let gap = 14;
+    let bw = ((sheet.w as i32 - pad * 2 - gap * 4) / 5) as u32;
     let bh = 74u32;
 
     let wifi_label = if app.system_status.wifi_enabled {
@@ -680,11 +681,11 @@ fn draw_controls_sheet(app: &mut EidolonApp) {
         } else {
             ButtonStyle::Hairline
         },
-        23.0,
+        21.0,
         Action::ToggleWifi,
     );
 
-    let auto_sleep = format!("Auto-sleep: {}", app.settings.auto_sleep_label());
+    let auto_sleep = format!("Sleep: {}", app.settings.auto_sleep_label());
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
@@ -692,7 +693,7 @@ fn draw_controls_sheet(app: &mut EidolonApp) {
         Rect::new(sheet.x + pad + (bw as i32 + gap), row1_y, bw, bh),
         &auto_sleep,
         ButtonStyle::Hairline,
-        21.0,
+        20.0,
         Action::CycleAutoSleep,
     );
 
@@ -701,10 +702,18 @@ fn draw_controls_sheet(app: &mut EidolonApp) {
         &mut app.atlas,
         &mut app.hits,
         Rect::new(sheet.x + pad + (bw as i32 + gap) * 2, row1_y, bw, bh),
-        "Clear screen",
-        ButtonStyle::Hairline,
-        22.0,
-        Action::FullRefresh,
+        if app.settings.swap_page_buttons {
+            "Keys: Swapped"
+        } else {
+            "Keys: Normal"
+        },
+        if app.settings.swap_page_buttons {
+            ButtonStyle::Ink
+        } else {
+            ButtonStyle::Hairline
+        },
+        20.0,
+        Action::ToggleSwapButtons,
     );
 
     ui::button(
@@ -712,9 +721,20 @@ fn draw_controls_sheet(app: &mut EidolonApp) {
         &mut app.atlas,
         &mut app.hits,
         Rect::new(sheet.x + pad + (bw as i32 + gap) * 3, row1_y, bw, bh),
+        "Clear screen",
+        ButtonStyle::Hairline,
+        20.0,
+        Action::FullRefresh,
+    );
+
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(sheet.x + pad + (bw as i32 + gap) * 4, row1_y, bw, bh),
         "Rest / Sleep",
         ButtonStyle::Hairline,
-        22.0,
+        20.0,
         Action::Sleep,
     );
 
@@ -947,11 +967,22 @@ fn draw_search_sheet(app: &mut EidolonApp) {
         2,
         theme::INK,
     );
-    let shown = if app.filter.query.is_empty() {
-        "Search by title or author…".to_string()
+    let in_catalog = app.screen == Screen::Addons;
+    let active_q = if in_catalog {
+        &app.catalog_query
     } else {
-        format!("{}|", app.filter.query)
+        &app.filter.query
     };
+    let shown = if active_q.is_empty() {
+        if in_catalog {
+            "Search this catalog…".to_string()
+        } else {
+            "Search by title or author…".to_string()
+        }
+    } else {
+        format!("{active_q}|")
+    };
+    let is_empty = active_q.is_empty();
     app.atlas.draw_text_ellipsis_ex(
         &mut app.canvas,
         &shown,
@@ -959,17 +990,13 @@ fn draw_search_sheet(app: &mut EidolonApp) {
         input_r.y + 18,
         input_r.w as i32 - 40,
         SERIF,
-        if app.filter.query.is_empty() {
+        if is_empty {
             FontWeight::Italic
         } else {
             FontWeight::Regular
         },
         30.0,
-        if app.filter.query.is_empty() {
-            theme::SLATE
-        } else {
-            theme::INK
-        },
+        if is_empty { theme::SLATE } else { theme::INK },
     );
 
     ui::button(
@@ -987,10 +1014,14 @@ fn draw_search_sheet(app: &mut EidolonApp) {
         &mut app.atlas,
         &mut app.hits,
         Rect::new(sheet.right() - 164, sheet.y + 30, 128, 68),
-        "Done",
+        if in_catalog { "Go" } else { "Done" },
         ButtonStyle::Ink,
         22.0,
-        Action::CloseOverlay,
+        if in_catalog {
+            Action::AddonsSearchCatalog
+        } else {
+            Action::CloseOverlay
+        },
     );
 
     let rows = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
@@ -1244,12 +1275,31 @@ fn draw_catalogs(app: &mut EidolonApp) {
             22.0,
             Action::AddonsBackToProviders,
         );
+        let search_r = Rect::new(w - MARGIN_X - 156, y0, 156, 50);
+        ui::button(
+            &mut app.canvas,
+            &mut app.atlas,
+            &mut app.hits,
+            search_r,
+            if app.catalog_query.is_empty() {
+                "Search"
+            } else {
+                "Search *"
+            },
+            if app.catalog_query.is_empty() {
+                ButtonStyle::Hairline
+            } else {
+                ButtonStyle::Ink
+            },
+            21.0,
+            Action::OpenSearch,
+        );
         app.atlas.draw_text_ellipsis_ex(
             &mut app.canvas,
             &feed_title,
             MARGIN_X + 194,
             y0 + 6,
-            w - MARGIN_X * 2 - 194,
+            (search_r.x - 16 - (MARGIN_X + 194)).max(200),
             SERIF,
             FontWeight::Bold,
             34.0,
@@ -1307,19 +1357,31 @@ fn draw_catalogs(app: &mut EidolonApp) {
             );
 
             let has_dl = item.download_url.is_some();
+            let has_nav = item.nav_url.is_some();
+            let (btn_lbl, btn_style, btn_act) = if has_dl {
+                ("Download", ButtonStyle::Ink, Action::AddonsDownloadItem(idx))
+            } else if has_nav {
+                (
+                    "Volumes ›",
+                    ButtonStyle::Hairline,
+                    Action::AddonsOpenSubCatalog(idx),
+                )
+            } else {
+                (
+                    "Unavailable",
+                    ButtonStyle::Tinted,
+                    Action::AddonsDownloadItem(idx),
+                )
+            };
             ui::button(
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
                 Rect::new(r.right() - 172, r.y + 66, 172, 60),
-                if has_dl { "Download" } else { "Unavailable" },
-                if has_dl {
-                    ButtonStyle::Ink
-                } else {
-                    ButtonStyle::Tinted
-                },
+                btn_lbl,
+                btn_style,
                 22.0,
-                Action::AddonsDownloadItem(idx),
+                btn_act,
             );
             ui::rule(&mut app.canvas, MARGIN_X, r.bottom() - 1, usable_w);
             cy += row_h;
@@ -1715,9 +1777,10 @@ fn draw_sleep_screen(app: &mut EidolonApp) {
         );
     }
 
+    let rest_line = format!("Resting  ·  {}  ·  press power to wake", local_time_hhmm());
     app.atlas.draw_text_ex(
         &mut app.canvas,
-        "Resting  ·  press power to wake",
+        &rest_line,
         w / 2,
         h - 116,
         SERIF,
@@ -1903,7 +1966,32 @@ fn draw_reader_hud(app: &mut EidolonApp) {
     ui::ink_rule(&mut app.canvas, 0, bot_r.y, w as u32);
 
     let pct = (((cur_page + 1) as f32 / total_pages as f32) * 100.0).round() as u32;
-    let pg_label = format!("Page {} of {}  ·  {}%", cur_page + 1, total_pages, pct);
+    let remaining_pages = total_pages.saturating_sub(cur_page + 1);
+    let secs_per_page = if app.reading_stats.avg_secs_per_page > 1.0 {
+        app.reading_stats.avg_secs_per_page
+    } else if kind == ReaderKind::Manga {
+        12.0
+    } else {
+        40.0
+    };
+    let eta_mins = ((remaining_pages as f32 * secs_per_page) / 60.0).round() as u32;
+    let eta_str = if remaining_pages == 0 {
+        "final page".to_string()
+    } else if eta_mins < 1 {
+        "<1 min left".to_string()
+    } else if eta_mins < 60 {
+        format!("~{eta_mins} min left")
+    } else {
+        format!("~{}h {}m left", eta_mins / 60, eta_mins % 60)
+    };
+    let pg_label = format!(
+        "Page {} of {}  ·  {}%  ·  {}  ·  {}",
+        cur_page + 1,
+        total_pages,
+        pct,
+        eta_str,
+        local_time_hhmm()
+    );
     app.atlas.draw_text_ex(
         &mut app.canvas,
         &pg_label,
@@ -2002,11 +2090,12 @@ fn draw_reader_hud(app: &mut EidolonApp) {
         ReaderKind::Text => {
             let font_sz = app.reader_prefs.font_size.round() as i32;
             let margin = app.reader_prefs.margin_x;
+            let font_name = app.atlas.font_display_name(app.reader_prefs.font_family);
             ui::button(
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(MARGIN_X, ctrl_y, 130, 62),
+                Rect::new(MARGIN_X, ctrl_y, 110, 62),
                 "A−",
                 ButtonStyle::Hairline,
                 25.0,
@@ -2015,11 +2104,11 @@ fn draw_reader_hud(app: &mut EidolonApp) {
             app.atlas.draw_text_ex(
                 &mut app.canvas,
                 &format!("{font_sz}pt"),
-                MARGIN_X + 196,
+                MARGIN_X + 162,
                 ctrl_y + 18,
                 NUM,
                 FontWeight::Regular,
-                22.0,
+                21.0,
                 theme::SLATE,
                 TextAlign::Center,
             );
@@ -2027,7 +2116,7 @@ fn draw_reader_hud(app: &mut EidolonApp) {
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(MARGIN_X + 262, ctrl_y, 130, 62),
+                Rect::new(MARGIN_X + 214, ctrl_y, 110, 62),
                 "A+",
                 ButtonStyle::Hairline,
                 25.0,
@@ -2037,20 +2126,30 @@ fn draw_reader_hud(app: &mut EidolonApp) {
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(MARGIN_X + 420, ctrl_y, 240, 62),
+                Rect::new(MARGIN_X + 344, ctrl_y, 260, 62),
+                &format!("Font: {font_name}"),
+                ButtonStyle::Hairline,
+                21.0,
+                Action::ReaderCycleFont,
+            );
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(MARGIN_X + 622, ctrl_y, 210, 62),
                 &format!("Margins: {margin}"),
                 ButtonStyle::Hairline,
-                22.0,
+                21.0,
                 Action::ReaderCycleMargin,
             );
             ui::button(
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(w - MARGIN_X - 210, ctrl_y, 210, 62),
+                Rect::new(w - MARGIN_X - 204, ctrl_y, 204, 62),
                 "Light & Sleep",
                 ButtonStyle::Tinted,
-                22.0,
+                21.0,
                 Action::ToggleQuickDrawer,
             );
         }
@@ -2549,4 +2648,17 @@ fn draw_usb_connected_screen(app: &mut EidolonApp) {
         theme::GRAPHITE,
         TextAlign::Center,
     );
+}
+
+/// Quiet local 24-hour clock string (`HH:MM`) using POSIX `localtime_r` (zero dependencies).
+fn local_time_hhmm() -> String {
+    #[cfg(unix)]
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&now, &mut tm).is_null() {
+            return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+        }
+    }
+    "00:00".to_string()
 }

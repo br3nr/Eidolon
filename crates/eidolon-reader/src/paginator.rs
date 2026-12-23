@@ -13,6 +13,7 @@ pub struct ReaderPrefs {
     pub margin_top: i32,
     pub margin_bottom: i32,
     pub line_spacing: f32,
+    pub font_family: FontFamily,
 }
 
 impl Default for ReaderPrefs {
@@ -23,6 +24,7 @@ impl Default for ReaderPrefs {
             margin_top: 112,
             margin_bottom: 120,
             line_spacing: 1.54,
+            font_family: FontFamily::Serif,
         }
     }
 }
@@ -87,6 +89,7 @@ pub fn paginate_book(
     let mut pages: Vec<TextPage> = Vec::new();
     let mut toc: Vec<TocEntry> = Vec::new();
 
+    let body_font = prefs.font_family;
     for chapter in &book.chapters {
         let start_page = pages.len();
         toc.push(TocEntry {
@@ -110,8 +113,7 @@ pub fn paginate_book(
                     if cursor_y > prefs.margin_top + 120 {
                         cursor_y += body_lh / 2;
                     }
-                    let lines =
-                        atlas.wrap_lines(s, text_w, FontFamily::Serif, FontWeight::Bold, h1_size);
+                    let lines = atlas.wrap_lines(s, text_w, body_font, FontWeight::Bold, h1_size);
                     if cursor_y + (lines.len() as i32) * h1_lh > max_y && !cur_elements.is_empty() {
                         push_page(&mut cur_elements, &mut pages, &chapter.title);
                         cursor_y = prefs.margin_top;
@@ -121,7 +123,7 @@ pub fn paginate_book(
                             text: line,
                             y: cursor_y,
                             indent_x: 0,
-                            family: FontFamily::Serif,
+                            family: body_font,
                             weight: FontWeight::Bold,
                             size_px: h1_size,
                             gray: color::BLACK,
@@ -133,8 +135,7 @@ pub fn paginate_book(
                 }
                 TextBlock::Heading2(s) => {
                     cursor_y += body_lh / 2;
-                    let lines =
-                        atlas.wrap_lines(s, text_w, FontFamily::Serif, FontWeight::Italic, h2_size);
+                    let lines = atlas.wrap_lines(s, text_w, body_font, FontWeight::Italic, h2_size);
                     if cursor_y + (lines.len() as i32) * h2_lh > max_y && !cur_elements.is_empty() {
                         push_page(&mut cur_elements, &mut pages, &chapter.title);
                         cursor_y = prefs.margin_top;
@@ -144,7 +145,7 @@ pub fn paginate_book(
                             text: line,
                             y: cursor_y,
                             indent_x: 0,
-                            family: FontFamily::Serif,
+                            family: body_font,
                             weight: FontWeight::Italic,
                             size_px: h2_size,
                             gray: color::CHARCOAL,
@@ -157,7 +158,7 @@ pub fn paginate_book(
                     let lines = atlas.wrap_lines(
                         s,
                         text_w,
-                        FontFamily::Serif,
+                        body_font,
                         FontWeight::Regular,
                         prefs.font_size,
                     );
@@ -170,7 +171,7 @@ pub fn paginate_book(
                             text: line,
                             y: cursor_y,
                             indent_x: 0,
-                            family: FontFamily::Serif,
+                            family: body_font,
                             weight: FontWeight::Regular,
                             size_px: prefs.font_size,
                             gray: color::BLACK,
@@ -186,7 +187,7 @@ pub fn paginate_book(
                     let lines = atlas.wrap_lines(
                         s,
                         text_w - indent,
-                        FontFamily::Serif,
+                        body_font,
                         FontWeight::Italic,
                         q_size,
                     );
@@ -208,7 +209,7 @@ pub fn paginate_book(
                             text: line,
                             y: cursor_y,
                             indent_x: indent,
-                            family: FontFamily::Serif,
+                            family: body_font,
                             weight: FontWeight::Italic,
                             size_px: q_size,
                             gray: color::CHARCOAL,

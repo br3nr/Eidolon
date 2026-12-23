@@ -9,7 +9,10 @@ pub mod manifest;
 pub mod opds;
 pub mod registry;
 
-pub use client::{download_asset, fetch_provider_catalog, CatalogBrowseResult};
+pub use client::{
+    download_asset, fetch_provider_catalog, fetch_provider_catalog_with_query, fetch_sub_catalog,
+    CatalogBrowseResult,
+};
 pub use manifest::{AddonManifest, CatalogDescriptor, DownloadAsset, ManifestCatalogItem};
 pub use opds::{parse_opds_feed, OpdsEntry, OpdsFeed};
 pub use registry::{AddonKind, AddonProvider, AddonRegistry};

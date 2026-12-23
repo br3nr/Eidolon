@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eidolon_addons::{
-    download_asset, fetch_provider_catalog, AddonRegistry, CatalogItem,
+    download_asset, fetch_provider_catalog, fetch_provider_catalog_with_query, fetch_sub_catalog,
+    AddonRegistry, CatalogItem,
 };
 use eidolon_gfx::{Canvas, FontAtlas};
 use eidolon_hal::{
@@ -12,8 +13,8 @@ use eidolon_hal::{
     SystemStatus, TouchPhase,
 };
 use eidolon_library::{
-    load_thumbnail, BookRecord, BookmarkRecord, LibraryDb, LibraryFilter, RawThumbnail, ShelfKind,
-    SortOrder,
+    load_thumbnail, BookRecord, BookmarkRecord, LibraryDb, LibraryFilter, RawThumbnail,
+    ReadingStats, ShelfKind, SortOrder,
 };
 use eidolon_notes::{export_page_svg, Notebook, NotesDb, PageTemplate, PenTool, StrokePoint, VectorStroke};
 use eidolon_reader::{BookSession, MangaOptions, PageRender, ReaderKind, ReaderPrefs};
@@ -93,6 +94,7 @@ pub enum Action {
     ReaderJumpDelta(i32),
     ReaderFontDelta(i8),
     ReaderCycleMargin,
+    ReaderCycleFont,
     MangaToggleCrop,
     MangaToggleSplit,
     MangaToggleRtl,
@@ -105,6 +107,7 @@ pub enum Action {
     SetWarmth(u8),
     ToggleWifi,
     ToggleWifiServer,
+    ToggleSwapButtons,
     CycleAutoSleep,
     FullRefresh,
     Sleep,
@@ -127,6 +130,8 @@ pub enum Action {
     AddonsBrowseProvider(usize),
     AddonsLoadDemoCatalog,
     AddonsBackToProviders,
+    AddonsOpenSubCatalog(usize),
+    AddonsSearchCatalog,
     AddonsDownloadItem(usize),
 }
 
@@ -182,6 +187,8 @@ pub struct EidolonApp {
     pub reader_bookmarks: Vec<BookmarkRecord>,
     pub toc_show_bookmarks: bool,
     pub reader_page_annotations: Vec<VectorStroke>,
+    pub reading_stats: ReadingStats,
+    page_entered_at: Instant,
     pub reader_prefs: ReaderPrefs,
     pub manga_opts: MangaOptions,
     pub turns_since_flash: u32,
@@ -201,6 +208,8 @@ pub struct EidolonApp {
     pub addons_download_dir: PathBuf,
     pub addons_thumb_dir: PathBuf,
     pub active_catalog_title: Option<String>,
+    pub active_provider_idx: Option<usize>,
+    pub catalog_query: String,
     pub catalog_items: Vec<CatalogItem>,
     pub addons_status: String,
     active_stroke_buf: Vec<StrokePoint>,
@@ -236,6 +245,7 @@ impl EidolonApp {
         } else {
             Vec::new()
         };
+        let reading_stats = db.reading_stats_today(None).unwrap_or_default();
         Ok(Self {
             screen: Screen::Library,
             view_mode: LibraryViewMode::Grid,
@@ -264,6 +274,8 @@ impl EidolonApp {
             reader_bookmarks: Vec::new(),
             toc_show_bookmarks: false,
             reader_page_annotations: Vec::new(),
+            reading_stats,
+            page_entered_at: Instant::now(),
             reader_prefs: ReaderPrefs::default(),
             manga_opts: MangaOptions::default(),
             turns_since_flash: 0,
@@ -283,6 +295,8 @@ impl EidolonApp {
             addons_download_dir: PathBuf::from("out/downloads"),
             addons_thumb_dir: PathBuf::from("out/thumbs"),
             active_catalog_title: None,
+            active_provider_idx: None,
+            catalog_query: String::new(),
             catalog_items: Vec::new(),
             addons_status: "Edit /mnt/onboard/.adds/eidolon/addons.json to add OPDS or manifest.json URLs.".to_string(),
             active_stroke_buf: Vec::new(),
@@ -338,7 +352,9 @@ impl EidolonApp {
     /// Attach persistent settings (`settings.json`) and apply them immediately.
     pub fn attach_settings(&mut self, path: PathBuf) {
         let loaded = UserSettings::load_or_default(&path);
-        self.reader_prefs = loaded.reader_prefs();
+        let mut prefs = loaded.reader_prefs();
+        prefs.font_family = self.atlas.font_family_by_name(&loaded.reader_font);
+        self.reader_prefs = prefs;
         self.manga_opts = loaded.manga_options();
         self.view_mode = if loaded.list_view {
             LibraryViewMode::List
@@ -349,9 +365,18 @@ impl EidolonApp {
         self.settings_path = Some(path);
     }
 
+    /// Scan `/mnt/onboard/fonts/` for custom `.ttf`/`.otf` reading fonts and re-apply
+    /// the user's saved `reader_font` preference.
+    pub fn load_user_fonts(&mut self, dir: &std::path::Path) -> usize {
+        let count = self.atlas.load_user_fonts(dir);
+        self.reader_prefs.font_family = self.atlas.font_family_by_name(&self.settings.reader_font);
+        count
+    }
+
     fn save_settings(&mut self) {
         self.settings.font_size = self.reader_prefs.font_size;
         self.settings.margin_x = self.reader_prefs.margin_x;
+        self.settings.reader_font = self.atlas.font_display_name(self.reader_prefs.font_family);
         self.settings.manga_auto_crop = self.manga_opts.auto_crop;
         self.settings.manga_split_spreads = self.manga_opts.split_spreads;
         self.settings.manga_rtl = self.manga_opts.rtl;
@@ -781,8 +806,22 @@ impl EidolonApp {
         sys: &mut dyn SystemControl,
     ) -> Result<AppSignal> {
         match btn {
-            Button::PageNext => self.apply_action(Action::NextPage, db, display, sys),
-            Button::PagePrev => self.apply_action(Action::PrevPage, db, display, sys),
+            Button::PageNext => {
+                let act = if self.settings.swap_page_buttons {
+                    Action::PrevPage
+                } else {
+                    Action::NextPage
+                };
+                self.apply_action(act, db, display, sys)
+            }
+            Button::PagePrev => {
+                let act = if self.settings.swap_page_buttons {
+                    Action::NextPage
+                } else {
+                    Action::PrevPage
+                };
+                self.apply_action(act, db, display, sys)
+            }
             Button::Home => self.apply_action(Action::SwitchScreen(Screen::Library), db, display, sys),
             Button::Back => self.apply_action(Action::CloseOverlay, db, display, sys),
             Button::Wake => Ok(AppSignal::Continue),
@@ -862,7 +901,12 @@ impl EidolonApp {
                 self.force_redraw(RefreshMode::PartialGray);
             }
             Action::SearchKey(ch) => {
-                if self.filter.query.len() < 32 {
+                if self.screen == Screen::Addons {
+                    if self.catalog_query.len() < 32 {
+                        self.catalog_query.push(ch);
+                        self.force_redraw(RefreshMode::PartialGray);
+                    }
+                } else if self.filter.query.len() < 32 {
                     self.filter.query.push(ch);
                     self.page = 0;
                     self.reload_books(db)?;
@@ -870,16 +914,26 @@ impl EidolonApp {
                 }
             }
             Action::SearchBackspace => {
-                self.filter.query.pop();
-                self.page = 0;
-                self.reload_books(db)?;
-                self.force_redraw(RefreshMode::PartialGray);
+                if self.screen == Screen::Addons {
+                    self.catalog_query.pop();
+                    self.force_redraw(RefreshMode::PartialGray);
+                } else {
+                    self.filter.query.pop();
+                    self.page = 0;
+                    self.reload_books(db)?;
+                    self.force_redraw(RefreshMode::PartialGray);
+                }
             }
             Action::SearchClear => {
-                self.filter.query.clear();
-                self.page = 0;
-                self.reload_books(db)?;
-                self.force_redraw(RefreshMode::PartialGray);
+                if self.screen == Screen::Addons {
+                    self.catalog_query.clear();
+                    self.force_redraw(RefreshMode::PartialGray);
+                } else {
+                    self.filter.query.clear();
+                    self.page = 0;
+                    self.reload_books(db)?;
+                    self.force_redraw(RefreshMode::PartialGray);
+                }
             }
             Action::PrevPage => {
                 if self.screen == Screen::Reader {
@@ -922,6 +976,8 @@ impl EidolonApp {
                     self.reader_page = Some(rendered);
                     self.reader = Some(session);
                     self.toc_show_bookmarks = false;
+                    self.page_entered_at = Instant::now();
+                    self.reading_stats = db.reading_stats_today(Some(book.id)).unwrap_or_default();
                     self.reload_reader_extras(db);
                     self.turns_since_flash = 0;
                     self.screen = Screen::Reader;
@@ -935,6 +991,7 @@ impl EidolonApp {
                 self.reader_page = None;
                 self.reader_bookmarks.clear();
                 self.reader_page_annotations.clear();
+                self.reading_stats = db.reading_stats_today(None).unwrap_or_default();
                 self.overlay = Overlay::None;
                 self.screen = Screen::Library;
                 let _ = self.reload_books(db);
@@ -1021,6 +1078,17 @@ impl EidolonApp {
                     self.force_redraw(RefreshMode::PartialGray);
                 }
             }
+            Action::ReaderCycleFont => {
+                let (next_fam, _name) = self.atlas.next_reader_font(self.reader_prefs.font_family);
+                self.reader_prefs.font_family = next_fam;
+                self.save_settings();
+                if let Some(ref mut session) = self.reader {
+                    session.update_text_prefs(self.reader_prefs, &mut self.atlas);
+                    self.reader_page = Some(session.render_current_page(&mut self.atlas)?);
+                    self.persist_reader_progress(db);
+                    self.force_redraw(RefreshMode::PartialGray);
+                }
+            }
             Action::MangaToggleCrop => {
                 self.manga_opts.auto_crop = !self.manga_opts.auto_crop;
                 self.save_settings();
@@ -1098,6 +1166,11 @@ impl EidolonApp {
                 }
                 self.force_redraw(RefreshMode::PartialGray);
                 return Ok(AppSignal::ToggleWifiServer);
+            }
+            Action::ToggleSwapButtons => {
+                self.settings.swap_page_buttons = !self.settings.swap_page_buttons;
+                self.save_settings();
+                self.force_redraw(RefreshMode::PartialGray);
             }
             Action::CycleAutoSleep => {
                 self.settings.cycle_auto_sleep();
@@ -1260,6 +1333,8 @@ impl EidolonApp {
             }
             Action::AddonsBrowseProvider(idx) => {
                 if let Some(provider) = self.addons_registry.providers.get(idx).cloned() {
+                    self.active_provider_idx = Some(idx);
+                    self.catalog_query.clear();
                     self.addons_status = format!("Fetching {}...", provider.name);
                     match fetch_provider_catalog(&provider) {
                         Ok(res) => {
@@ -1275,7 +1350,67 @@ impl EidolonApp {
                     self.force_redraw(RefreshMode::PartialGray);
                 }
             }
+            Action::AddonsSearchCatalog => {
+                self.overlay = Overlay::None;
+                let q = self.catalog_query.trim().to_string();
+                if let Some(idx) = self.active_provider_idx {
+                    if let Some(provider) = self.addons_registry.providers.get(idx).cloned() {
+                        match fetch_provider_catalog_with_query(
+                            &provider,
+                            if q.is_empty() { None } else { Some(q.as_str()) },
+                        ) {
+                            Ok(res) => {
+                                self.active_catalog_title = Some(if q.is_empty() {
+                                    res.feed_title
+                                } else {
+                                    format!("{} · “{q}”", res.feed_title)
+                                });
+                                self.catalog_items = res.items;
+                                self.addons_status = format!(
+                                    "{} results from {}",
+                                    self.catalog_items.len(),
+                                    provider.name
+                                );
+                            }
+                            Err(err) => {
+                                self.addons_status = format!("Search failed: {err}");
+                            }
+                        }
+                    }
+                } else if !q.is_empty() {
+                    let ql = q.to_ascii_lowercase();
+                    self.catalog_items.retain(|i| {
+                        i.title.to_ascii_lowercase().contains(&ql)
+                            || i.author.to_ascii_lowercase().contains(&ql)
+                    });
+                    self.addons_status = format!("Filtered demo catalog for “{q}”");
+                }
+                self.force_redraw(RefreshMode::PartialGray);
+            }
+            Action::AddonsOpenSubCatalog(idx) => {
+                if let Some(item) = self.catalog_items.get(idx).cloned() {
+                    if let Some(ref url) = item.nav_url {
+                        match fetch_sub_catalog(url, &item.title) {
+                            Ok(res) => {
+                                self.active_catalog_title = Some(res.feed_title);
+                                self.catalog_items = res.items;
+                                self.addons_status = format!(
+                                    "Opened {} ({} items)",
+                                    item.title,
+                                    self.catalog_items.len()
+                                );
+                            }
+                            Err(err) => {
+                                self.addons_status = format!("Failed to open '{}': {err}", item.title);
+                            }
+                        }
+                        self.force_redraw(RefreshMode::PartialGray);
+                    }
+                }
+            }
             Action::AddonsLoadDemoCatalog => {
+                self.active_provider_idx = None;
+                self.catalog_query.clear();
                 self.active_catalog_title = Some("Standard Ebooks & Indie OC (Demo Feed)".to_string());
                 self.catalog_items = vec![
                     CatalogItem {
@@ -1311,6 +1446,8 @@ impl EidolonApp {
             }
             Action::AddonsBackToProviders => {
                 self.active_catalog_title = None;
+                self.active_provider_idx = None;
+                self.catalog_query.clear();
                 self.catalog_items.clear();
                 self.force_redraw(RefreshMode::PartialGray);
             }
@@ -1352,9 +1489,14 @@ impl EidolonApp {
             return Ok(());
         }
         let is_manga = session.kind == ReaderKind::Manga;
+        let book_id = session.book_id;
         session.go_to_page(target);
         let rendered = session.render_current_page(&mut self.atlas)?;
         self.reader_page = Some(rendered);
+        let elapsed = self.page_entered_at.elapsed().as_secs();
+        self.page_entered_at = Instant::now();
+        let _ = db.record_reading_turn(book_id, elapsed);
+        self.reading_stats = db.reading_stats_today(Some(book_id)).unwrap_or_default();
         self.persist_reader_progress(db);
         self.reload_reader_extras(db);
 

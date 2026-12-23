@@ -90,6 +90,10 @@ fn run_kobo(args: &[String]) -> Result<i32> {
     // Paint the UI IMMEDIATELY from cached SQLite records before scanning onboard storage.
     let mut app = EidolonApp::new(info, sys.status(), input.probe_summary(), &db)?;
     app.attach_settings(data_dir.join("settings.json"));
+    let loaded_fonts = app.load_user_fonts(&books_root.join("fonts"));
+    if loaded_fonts > 0 {
+        eprintln!("[eidolon] loaded {loaded_fonts} custom user font(s) from /mnt/onboard/fonts/");
+    }
     let downloads_dir = books_root.join("Downloads/Eidolon");
     let notes_export_dir = books_root.join("EidolonNotes");
     let addons_path = data_dir.join("addons.json");

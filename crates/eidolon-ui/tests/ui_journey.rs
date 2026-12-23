@@ -414,3 +414,56 @@ fn modal_popups_absorb_taps_and_never_click_through() {
     assert_eq!(app.overlay, Overlay::None);
     assert_eq!(app.screen, Screen::Library);
 }
+
+#[test]
+fn reader_font_cycle_swap_buttons_and_catalog_search_work() {
+    let (mut app, db, mut display, mut sys) = setup();
+    app.render_and_flush(&mut display).unwrap();
+
+    // 1. Reader live font cycle (Newsreader -> Atkinson -> Newsreader) + reading stats tracking
+    app.apply_action(Action::StartReading(0), &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::JumpToPage(0), &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.atlas.font_display_name(app.reader_prefs.font_family), "Newsreader");
+    app.apply_action(Action::ReaderCycleFont, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.atlas.font_display_name(app.reader_prefs.font_family), "Atkinson");
+
+    // 2. Physical page button swap reverses PageNext / PagePrev
+    app.apply_action(Action::NextPage, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.reader.as_ref().unwrap().current_page, 1);
+    assert_eq!(app.reading_stats.today_pages, 1);
+    app.apply_action(Action::ToggleSwapButtons, &db, &mut display, &mut sys)
+        .unwrap();
+    assert!(app.settings.swap_page_buttons);
+    // With buttons swapped, Button::PageNext steps backward to page 0!
+    app.handle_event(
+        InputEvent::ButtonDown(Button::PageNext),
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    assert_eq!(app.reader.as_ref().unwrap().current_page, 0);
+
+    // 3. Catalog live search filters demo catalog cleanly
+    app.apply_action(Action::CloseReader, &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::SwitchScreen(Screen::Addons), &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::AddonsLoadDemoCatalog, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.catalog_items.len(), 3);
+    app.apply_action(Action::OpenSearch, &db, &mut display, &mut sys)
+        .unwrap();
+    for ch in ['f', 'r', 'a', 'n', 'k'] {
+        app.apply_action(Action::SearchKey(ch), &db, &mut display, &mut sys)
+            .unwrap();
+    }
+    app.apply_action(Action::AddonsSearchCatalog, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.catalog_items.len(), 1);
+    assert_eq!(app.catalog_items[0].title, "Frankenstein");
+}

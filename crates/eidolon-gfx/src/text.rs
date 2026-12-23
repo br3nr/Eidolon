@@ -23,6 +23,8 @@ pub enum FontFamily {
     Serif,
     Sans,
     Mono,
+    /// User-supplied `.ttf`/`.otf` font loaded from `/mnt/onboard/fonts/`.
+    Custom(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -45,7 +47,13 @@ struct CachedGlyph {
     bitmap: Vec<u8>,
 }
 
-/// Fast glyph-cached font renderer with zero runtime filesystem dependencies.
+struct CustomFontEntry {
+    name: String,
+    font: Font,
+}
+
+/// Fast glyph-cached font renderer with zero runtime filesystem dependencies,
+/// plus optional user `.ttf`/`.otf` font loading from `/mnt/onboard/fonts/`.
 pub struct FontAtlas {
     serif_regular: Font,
     serif_bold: Font,
@@ -54,6 +62,7 @@ pub struct FontAtlas {
     sans_bold: Font,
     mono_regular: Font,
     mono_bold: Font,
+    custom_fonts: Vec<CustomFontEntry>,
     cache: HashMap<(FontFamily, FontWeight, u16, char), CachedGlyph>,
 }
 
@@ -87,8 +96,98 @@ impl FontAtlas {
             sans_bold,
             mono_regular,
             mono_bold,
+            custom_fonts: Vec::new(),
             cache: HashMap::with_capacity(1536),
         }
+    }
+
+    /// Scan a user font directory (e.g. `/mnt/onboard/fonts/`) for `.ttf` and `.otf`
+    /// fonts, loading up to 16 fonts for live selection inside the EPUB reader.
+    pub fn load_user_fonts(&mut self, dir: &std::path::Path) -> usize {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut files: Vec<std::path::PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name.starts_with('.') {
+                    return false;
+                }
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                ext == "ttf" || ext == "otf"
+            })
+            .collect();
+        files.sort();
+
+        let mut loaded = 0;
+        for path in files.into_iter().take(16) {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) else {
+                continue;
+            };
+            let label = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().replace(['_', '-'], " "))
+                .unwrap_or_else(|| "Custom".to_string());
+            if !self.custom_fonts.iter().any(|c| c.name == label) {
+                self.custom_fonts.push(CustomFontEntry { name: label, font });
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+
+    pub fn reader_font_choices(&self) -> Vec<(FontFamily, String)> {
+        let mut choices = vec![
+            (FontFamily::Serif, "Newsreader".to_string()),
+            (FontFamily::Sans, "Atkinson".to_string()),
+        ];
+        for (i, c) in self.custom_fonts.iter().enumerate() {
+            choices.push((FontFamily::Custom(i), c.name.clone()));
+        }
+        choices
+    }
+
+    pub fn font_family_by_name(&self, name: &str) -> FontFamily {
+        if name.eq_ignore_ascii_case("Atkinson") || name.eq_ignore_ascii_case("Sans") {
+            return FontFamily::Sans;
+        }
+        for (i, c) in self.custom_fonts.iter().enumerate() {
+            if c.name.eq_ignore_ascii_case(name) {
+                return FontFamily::Custom(i);
+            }
+        }
+        FontFamily::Serif
+    }
+
+    pub fn font_display_name(&self, family: FontFamily) -> String {
+        match family {
+            FontFamily::Serif => "Newsreader".to_string(),
+            FontFamily::Sans => "Atkinson".to_string(),
+            FontFamily::Mono => "Mono".to_string(),
+            FontFamily::Custom(idx) => self
+                .custom_fonts
+                .get(idx)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "Newsreader".to_string()),
+        }
+    }
+
+    pub fn next_reader_font(&self, current: FontFamily) -> (FontFamily, String) {
+        let choices = self.reader_font_choices();
+        let pos = choices
+            .iter()
+            .position(|(f, _)| *f == current)
+            .unwrap_or(0);
+        choices[(pos + 1) % choices.len()].clone()
     }
 
     fn font(&self, family: FontFamily, weight: FontWeight) -> &Font {
@@ -100,6 +199,11 @@ impl FontAtlas {
             (FontFamily::Sans, _) => &self.sans_regular,
             (FontFamily::Mono, FontWeight::Bold) => &self.mono_bold,
             (FontFamily::Mono, _) => &self.mono_regular,
+            (FontFamily::Custom(idx), _) => self
+                .custom_fonts
+                .get(idx)
+                .map(|c| &c.font)
+                .unwrap_or(&self.serif_regular),
         }
     }
 

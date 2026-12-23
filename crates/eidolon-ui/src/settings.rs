@@ -19,6 +19,12 @@ pub struct UserSettings {
     /// Full anti-ghosting flash cadence in manga mode (1, 2, 3, or 6 pages; default 3).
     #[serde(default = "default_manga_flash_every")]
     pub manga_flash_every: u8,
+    /// Selected EPUB reader typeface ("Newsreader", "Atkinson", or a user font in `/mnt/onboard/fonts/`).
+    #[serde(default = "default_reader_font")]
+    pub reader_font: String,
+    /// Swap Kobo Sage physical page-turn buttons (top <-> bottom) for left/right grip preference.
+    #[serde(default)]
+    pub swap_page_buttons: bool,
     /// Idle minutes before rendering the book-cover sleep screen & suspending (0 = Off).
     pub auto_sleep_mins: u16,
     pub list_view: bool,
@@ -26,6 +32,10 @@ pub struct UserSettings {
 
 fn default_manga_flash_every() -> u8 {
     3
+}
+
+fn default_reader_font() -> String {
+    "Newsreader".to_string()
 }
 
 impl Default for UserSettings {
@@ -39,6 +49,8 @@ impl Default for UserSettings {
             manga_gamma: 1.6,
             manga_atkinson: false,
             manga_flash_every: 3,
+            reader_font: default_reader_font(),
+            swap_page_buttons: false,
             auto_sleep_mins: 10,
             list_view: false,
         }
