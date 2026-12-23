@@ -1,3 +1,6 @@
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod wifi_server;
+
 use std::env;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
@@ -87,15 +90,12 @@ fn run_kobo(args: &[String]) -> Result<i32> {
     // Paint the UI IMMEDIATELY from cached SQLite records before scanning onboard storage.
     let mut app = EidolonApp::new(info, sys.status(), input.probe_summary(), &db)?;
     app.attach_settings(data_dir.join("settings.json"));
-    let _ = app.attach_notes_storage(
-        &data_dir.join("notes.db"),
-        books_root.join("EidolonNotes"),
-    );
-    let _ = app.attach_addons_storage(
-        &data_dir.join("addons.json"),
-        books_root.join("Downloads/Eidolon"),
-        thumb_dir.clone(),
-    );
+    let downloads_dir = books_root.join("Downloads/Eidolon");
+    let notes_export_dir = books_root.join("EidolonNotes");
+    let addons_path = data_dir.join("addons.json");
+
+    let _ = app.attach_notes_storage(&data_dir.join("notes.db"), notes_export_dir.clone());
+    let _ = app.attach_addons_storage(&addons_path, downloads_dir.clone(), thumb_dir.clone());
     app.scanning = true;
     if let Some(report) = app.render_and_flush(&mut display)? {
         eprintln!(
@@ -130,6 +130,9 @@ fn run_kobo(args: &[String]) -> Result<i32> {
         });
     }
 
+    let (wifi_tx, wifi_rx) = mpsc::channel();
+    let mut wifi_srv: Option<wifi_server::WifiServerHandle> = None;
+
     let mut last_activity = Instant::now();
     loop {
         if let Ok(_ok) = scan_rx.try_recv() {
@@ -137,6 +140,36 @@ fn run_kobo(args: &[String]) -> Result<i32> {
             let _ = app.reload_books(&db);
             app.force_redraw(RefreshMode::PartialGray);
             let _ = app.render_and_flush(&mut display);
+        }
+
+        while let Ok(wev) = wifi_rx.try_recv() {
+            last_activity = Instant::now();
+            match wev {
+                wifi_server::WifiServerEvent::BookUploaded(path) => {
+                    eprintln!("[eidolon] wireless book received: {}", path.display());
+                    let _ = scan_directory(&downloads_dir, &thumb_dir, &db);
+                    let _ = app.reload_books(&db);
+                    app.force_redraw(RefreshMode::PartialGray);
+                    let _ = app.render_and_flush(&mut display);
+                }
+                wifi_server::WifiServerEvent::AddonsUpdated => {
+                    eprintln!("[eidolon] addons.json updated via Wi-Fi Drop");
+                    let _ = app.attach_addons_storage(
+                        &addons_path,
+                        downloads_dir.clone(),
+                        thumb_dir.clone(),
+                    );
+                    app.force_redraw(RefreshMode::PartialGray);
+                    let _ = app.render_and_flush(&mut display);
+                }
+                wifi_server::WifiServerEvent::ApplyOtaUpdate => {
+                    eprintln!("[eidolon] wireless OTA update staged — exiting with code 43.");
+                    if let Some(srv) = wifi_srv.take() {
+                        srv.stop();
+                    }
+                    return Ok(43);
+                }
+            }
         }
 
         let poll_wait = if app.is_drawing_active() {
@@ -149,13 +182,59 @@ fn run_kobo(args: &[String]) -> Result<i32> {
             match app.handle_event(ev, &db, &mut display, &mut sys)? {
                 AppSignal::ExitToNickel => {
                     eprintln!("[eidolon] ExitToNickel requested, shutting down cleanly.");
+                    if let Some(srv) = wifi_srv.take() {
+                        srv.stop();
+                    }
                     return Ok(0);
                 }
                 AppSignal::EnterUsbMode => {
                     eprintln!("[eidolon] USB Mass Storage requested, exiting with code 42.");
+                    if let Some(srv) = wifi_srv.take() {
+                        srv.stop();
+                    }
                     return Ok(42);
                 }
+                AppSignal::ToggleWifiServer => {
+                    if app.wifi_server_active {
+                        if wifi_srv.is_none() {
+                            let pin = wifi_server::generate_session_pin();
+                            let cfg = wifi_server::WifiServerConfig {
+                                bind_addr: "0.0.0.0:8080".to_string(),
+                                pin: pin.clone(),
+                                data_dir: data_dir.clone(),
+                                downloads_dir: downloads_dir.clone(),
+                                notes_dir: notes_export_dir.clone(),
+                                addons_path: addons_path.clone(),
+                            };
+                            match wifi_server::WifiServerHandle::start(cfg, wifi_tx.clone()) {
+                                Ok(srv) => {
+                                    let ip_str = sys
+                                        .local_ip()
+                                        .map(|ip| format!("http://{ip}:{}", srv.port))
+                                        .unwrap_or_else(|| "Connecting Wi-Fi…".to_string());
+                                    app.wifi_server_info = Some(format!("{ip_str} · PIN {}", srv.pin));
+                                    wifi_srv = Some(srv);
+                                }
+                                Err(err) => {
+                                    eprintln!("[eidolon] Wi-Fi server error: {err:#}");
+                                    app.wifi_server_active = false;
+                                    app.wifi_server_info = Some("Wi-Fi server failed to bind".to_string());
+                                }
+                            }
+                        }
+                    } else if let Some(srv) = wifi_srv.take() {
+                        srv.stop();
+                        app.wifi_server_info = None;
+                    }
+                    app.force_redraw(RefreshMode::PartialGray);
+                }
                 AppSignal::Continue => {}
+            }
+            // If user turned Wi-Fi off directly while server was running, stop server cleanly.
+            if !app.wifi_server_active && wifi_srv.is_some() {
+                if let Some(srv) = wifi_srv.take() {
+                    srv.stop();
+                }
             }
             app.render_and_flush(&mut display)?;
         } else {
@@ -166,8 +245,20 @@ fn run_kobo(args: &[String]) -> Result<i32> {
                 last_activity = Instant::now();
                 app.render_and_flush(&mut display)?;
             }
-            // Battery hygiene: auto-disable idle Wi-Fi after 5 minutes when not browsing Catalogs.
+            // Update displayed LAN IP once DHCP finishes after enabling Wi-Fi Drop.
+            if let Some(ref srv) = wifi_srv {
+                if let Some(ip) = sys.local_ip() {
+                    let expected = format!("http://{ip}:{} · PIN {}", srv.port, srv.pin);
+                    if app.wifi_server_info.as_deref() != Some(expected.as_str()) {
+                        app.wifi_server_info = Some(expected);
+                        app.force_redraw(RefreshMode::PartialGray);
+                        let _ = app.render_and_flush(&mut display);
+                    }
+                }
+            }
+            // Battery hygiene: auto-disable idle Wi-Fi after 5 minutes when not browsing Catalogs or running Wi-Fi Drop.
             if app.system_status.wifi_enabled
+                && wifi_srv.is_none()
                 && app.screen != Screen::Addons
                 && last_activity.elapsed() >= Duration::from_secs(5 * 60)
             {
@@ -176,6 +267,7 @@ fn run_kobo(args: &[String]) -> Result<i32> {
                 app.system_status = sys.status();
             }
             if app.settings.auto_sleep_mins > 0
+                && wifi_srv.is_none()
                 && app.screen != Screen::Sleep
                 && last_activity.elapsed()
                     >= Duration::from_secs(u64::from(app.settings.auto_sleep_mins) * 60)

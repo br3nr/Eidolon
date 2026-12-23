@@ -697,24 +697,56 @@ fn draw_controls_sheet(app: &mut EidolonApp) {
         Action::Sleep,
     );
 
-    // Subtle bottom row: device colophon + Connect USB + Return to Nickel
+    // Subtle bottom row: wireless drop info / device colophon + Wi-Fi Drop + USB + Return to Nickel
     let foot_y = sheet.bottom() - 102;
-    let nickel_r = Rect::new(sheet.right() - pad - 216, foot_y + 4, 216, 56);
-    let usb_r = Rect::new(nickel_r.x - 16 - 196, foot_y + 4, 196, 56);
-    let colophon = format!(
-        "{}  ·  {}×{}  ·  {}",
-        app.device_info.model, app.device_info.width, app.device_info.height, app.device_info.backend
-    );
+    let nickel_r = Rect::new(sheet.right() - pad - 208, foot_y + 4, 208, 56);
+    let usb_r = Rect::new(nickel_r.x - 14 - 172, foot_y + 4, 172, 56);
+    let drop_r = Rect::new(usb_r.x - 14 - 188, foot_y + 4, 188, 56);
+
+    let left_line = if let Some(ref info) = app.wifi_server_info {
+        info.clone()
+    } else {
+        format!(
+            "{}  ·  {}×{}",
+            app.device_info.model, app.device_info.width, app.device_info.height
+        )
+    };
     app.atlas.draw_text_ellipsis_ex(
         &mut app.canvas,
-        &colophon,
+        &left_line,
         sheet.x + pad,
-        foot_y + 22,
-        (usb_r.x - 20 - (sheet.x + pad)).max(180),
-        SERIF,
-        FontWeight::Italic,
-        21.0,
-        theme::SLATE,
+        foot_y + 20,
+        (drop_r.x - 16 - (sheet.x + pad)).max(160),
+        if app.wifi_server_info.is_some() { NUM } else { SERIF },
+        if app.wifi_server_info.is_some() {
+            FontWeight::Bold
+        } else {
+            FontWeight::Italic
+        },
+        20.0,
+        if app.wifi_server_info.is_some() {
+            theme::INK
+        } else {
+            theme::SLATE
+        },
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        drop_r,
+        if app.wifi_server_active {
+            "Wi-Fi Drop: On"
+        } else {
+            "Wi-Fi Drop"
+        },
+        if app.wifi_server_active {
+            ButtonStyle::Ink
+        } else {
+            ButtonStyle::Hairline
+        },
+        20.0,
+        Action::ToggleWifiServer,
     );
     ui::button(
         &mut app.canvas,
@@ -727,7 +759,7 @@ fn draw_controls_sheet(app: &mut EidolonApp) {
         } else {
             ButtonStyle::Hairline
         },
-        21.0,
+        20.0,
         Action::StartUsbMode,
     );
     ui::button(
@@ -737,7 +769,7 @@ fn draw_controls_sheet(app: &mut EidolonApp) {
         nickel_r,
         "Return to Nickel",
         ButtonStyle::Tinted,
-        21.0,
+        20.0,
         Action::ExitToNickel,
     );
 }

@@ -204,6 +204,14 @@ impl SystemControl for SimSystem {
         self.sleep_requests += 1;
         Ok(())
     }
+
+    fn local_ip(&self) -> Option<String> {
+        if self.status.wifi_enabled {
+            Some("192.168.1.42".to_string())
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]

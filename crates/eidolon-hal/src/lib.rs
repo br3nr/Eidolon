@@ -261,6 +261,10 @@ pub trait SystemControl {
     fn set_frontlight(&mut self, brightness: u8, warmth: u8) -> Result<()>;
     fn set_wifi(&mut self, enabled: bool) -> Result<()>;
     fn request_sleep(&mut self) -> Result<()>;
+    /// Current LAN IPv4 address (e.g. `192.168.1.42`) when Wi-Fi is connected.
+    fn local_ip(&self) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]

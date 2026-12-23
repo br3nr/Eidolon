@@ -173,6 +173,7 @@ dependencies = [
  "eidolon-library",
  "eidolon-sim",
  "eidolon-ui",
+ "serde_json",
 ]
 
 [[package]]

@@ -13,8 +13,9 @@ if [ "${EIDOLON_SUPERVISOR:-0}" != "1" ]; then
     cp -f "${EIDOLON_DIR}/launch.sh" "${TMP_RUN}/launch.sh"
     cp -f "${EIDOLON_DIR}/nickel.sh" "${TMP_RUN}/nickel.sh"
     [ -f "${EIDOLON_DIR}/usbms.sh" ] && cp -f "${EIDOLON_DIR}/usbms.sh" "${TMP_RUN}/usbms.sh"
-    chmod +x "${TMP_RUN}/launch.sh" "${TMP_RUN}/nickel.sh"
-    [ -f "${TMP_RUN}/usbms.sh" ] && chmod +x "${TMP_RUN}/usbms.sh"
+    [ -f "${EIDOLON_DIR}/wifi-up.sh" ] && cp -f "${EIDOLON_DIR}/wifi-up.sh" "${TMP_RUN}/wifi-up.sh"
+    [ -f "${EIDOLON_DIR}/wifi-down.sh" ] && cp -f "${EIDOLON_DIR}/wifi-down.sh" "${TMP_RUN}/wifi-down.sh"
+    chmod +x "${TMP_RUN}/"*.sh 2>/dev/null || true
     cd /tmp || exit 1
     EIDOLON_SUPERVISOR=1 exec "${TMP_RUN}/launch.sh"
 fi
@@ -71,6 +72,17 @@ while true; do
         # Refresh staged scripts in case an updated Eidolon was just deployed over USB
         [ -f "${EIDOLON_DIR}/usbms.sh" ] && cp -f "${EIDOLON_DIR}/usbms.sh" "${TMP_RUN}/usbms.sh" && chmod +x "${TMP_RUN}/usbms.sh"
         [ -f "${EIDOLON_DIR}/nickel.sh" ] && cp -f "${EIDOLON_DIR}/nickel.sh" "${TMP_RUN}/nickel.sh" && chmod +x "${TMP_RUN}/nickel.sh"
+        [ -f "${EIDOLON_DIR}/wifi-up.sh" ] && cp -f "${EIDOLON_DIR}/wifi-up.sh" "${TMP_RUN}/wifi-up.sh" && chmod +x "${TMP_RUN}/wifi-up.sh"
+        [ -f "${EIDOLON_DIR}/wifi-down.sh" ] && cp -f "${EIDOLON_DIR}/wifi-down.sh" "${TMP_RUN}/wifi-down.sh" && chmod +x "${TMP_RUN}/wifi-down.sh"
+        continue
+    fi
+
+    # Exit code 43 = wireless OTA update staged at eidolon.new via built-in Wi-Fi server!
+    if [ "${RC}" -eq 43 ] && [ -f "${EIDOLON_DIR}/eidolon.new" ]; then
+        echo "[eidolon] applying wireless OTA update..." >> "${LOG_FILE}"
+        mv -f "${EIDOLON_DIR}/eidolon.new" "${EIDOLON_DIR}/eidolon"
+        chmod +x "${EIDOLON_DIR}/eidolon" 2>/dev/null || true
+        sync
         continue
     fi
 

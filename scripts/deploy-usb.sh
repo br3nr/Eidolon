@@ -21,6 +21,8 @@ cp "${BIN}" "${KOBO_MOUNT}/.adds/eidolon/eidolon"
 cp kobo/eidolon/launch.sh "${KOBO_MOUNT}/.adds/eidolon/launch.sh"
 cp kobo/eidolon/nickel.sh "${KOBO_MOUNT}/.adds/eidolon/nickel.sh"
 cp kobo/eidolon/usbms.sh "${KOBO_MOUNT}/.adds/eidolon/usbms.sh"
+cp kobo/eidolon/wifi-up.sh "${KOBO_MOUNT}/.adds/eidolon/wifi-up.sh"
+cp kobo/eidolon/wifi-down.sh "${KOBO_MOUNT}/.adds/eidolon/wifi-down.sh"
 cp kobo/nm/eidolon "${KOBO_MOUNT}/.adds/nm/eidolon"
 
 # Strip any stray macOS AppleDouble files in our deployed directories

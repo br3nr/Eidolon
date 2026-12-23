@@ -103,6 +103,7 @@ pub enum Action {
     AdjustWarmth(i8),
     SetWarmth(u8),
     ToggleWifi,
+    ToggleWifiServer,
     CycleAutoSleep,
     FullRefresh,
     Sleep,
@@ -137,6 +138,7 @@ pub struct HitTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppSignal {
     Continue,
+    ToggleWifiServer,
     EnterUsbMode,
     ExitToNickel,
 }
@@ -160,6 +162,8 @@ pub struct EidolonApp {
     pub books: Vec<BookRecord>,
     pub device_info: DeviceInfo,
     pub system_status: SystemStatus,
+    pub wifi_server_active: bool,
+    pub wifi_server_info: Option<String>,
     pub input_probe: Vec<String>,
     pub last_refresh: Option<RefreshReport>,
     pub last_event_text: String,
@@ -238,6 +242,8 @@ impl EidolonApp {
             books,
             device_info,
             system_status,
+            wifi_server_active: false,
+            wifi_server_info: None,
             input_probe,
             last_refresh: None,
             last_event_text: "Ready — tap screen, press page buttons, or write with stylus".to_string(),
@@ -1038,7 +1044,23 @@ impl EidolonApp {
                 let next = !self.system_status.wifi_enabled;
                 sys.set_wifi(next)?;
                 self.system_status = sys.status();
+                if !next {
+                    self.wifi_server_active = false;
+                    self.wifi_server_info = None;
+                }
                 self.force_redraw(RefreshMode::PartialGray);
+            }
+            Action::ToggleWifiServer => {
+                if !self.wifi_server_active && !self.system_status.wifi_enabled {
+                    sys.set_wifi(true)?;
+                    self.system_status = sys.status();
+                }
+                self.wifi_server_active = !self.wifi_server_active;
+                if !self.wifi_server_active {
+                    self.wifi_server_info = None;
+                }
+                self.force_redraw(RefreshMode::PartialGray);
+                return Ok(AppSignal::ToggleWifiServer);
             }
             Action::CycleAutoSleep => {
                 self.settings.cycle_auto_sleep();

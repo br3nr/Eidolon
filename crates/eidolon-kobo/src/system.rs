@@ -139,9 +139,46 @@ impl SystemControl for KoboSystem {
 
     fn set_wifi(&mut self, enabled: bool) -> Result<()> {
         self.status.wifi_enabled = enabled;
-        let state = if enabled { "up" } else { "down" };
-        let _ = Command::new("/sbin/ifconfig").args(["wlan0", state]).status();
+        let script_name = if enabled { "wifi-up.sh" } else { "wifi-down.sh" };
+        let candidates = [
+            format!("/tmp/eidolon-run/{script_name}"),
+            format!("/mnt/onboard/.adds/eidolon/{script_name}"),
+        ];
+        if let Some(script) = candidates.iter().find(|p| Path::new(p).exists()) {
+            let _ = Command::new("/bin/sh").arg(script).status();
+        } else {
+            let state = if enabled { "up" } else { "down" };
+            let _ = Command::new("/sbin/ifconfig").args(["wlan0", state]).status();
+        }
         Ok(())
+    }
+
+    fn local_ip(&self) -> Option<String> {
+        let iface = std::env::var("INTERFACE").unwrap_or_else(|_| "wlan0".to_string());
+        if let Ok(out) = Command::new("/sbin/ifconfig").arg(&iface).output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for token in txt.split_whitespace() {
+                if let Some(ip) = token.strip_prefix("addr:") {
+                    if !ip.starts_with("127.") && ip.contains('.') {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(out) = Command::new("ip").args(["-4", "addr", "show", &iface]).output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("inet ") {
+                    if let Some(ip) = rest.split('/').next() {
+                        if !ip.starts_with("127.") && ip.contains('.') {
+                            return Some(ip.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn request_sleep(&mut self) -> Result<()> {
