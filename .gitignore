@@ -1,0 +1,25 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local simulator outputs & dumps
+/out/
+/tmp/
+*.log
+
+# macOS metadata
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+
+# Editor / IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local SQLite dev databases
+*.db
+*.db-shm
+*.db-wal
