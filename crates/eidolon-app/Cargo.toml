@@ -1,0 +1,19 @@
+[package]
+name = "eidolon-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "eidolon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+eidolon-hal = { path = "../eidolon-hal" }
+eidolon-library = { path = "../eidolon-library" }
+eidolon-sim = { path = "../eidolon-sim" }
+eidolon-ui = { path = "../eidolon-ui" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eidolon-kobo = { path = "../eidolon-kobo" }

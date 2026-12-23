@@ -1,0 +1,1 @@
+menu_item :main :Eidolon :cmd_spawn :quiet :/mnt/onboard/.adds/eidolon/launch.sh

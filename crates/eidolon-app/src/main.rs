@@ -1,0 +1,191 @@
+use std::env;
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
+
+use anyhow::Result;
+use eidolon_hal::{
+    Display, InputEvent, InputSource, RefreshMode, StylusEvent, SystemControl, TouchPhase,
+};
+use eidolon_library::{scan_directory, LibraryDb};
+use eidolon_sim::{SimDisplay, SimInput, SimSystem};
+#[cfg(target_os = "linux")]
+use eidolon_ui::AppSignal;
+use eidolon_ui::{Action, EidolonApp, Screen};
+
+fn main() -> Result<()> {
+    let args: Vec<String> = env::args().collect();
+
+    if let Some(pos) = args.iter().position(|a| a == "--sim-snapshots") {
+        let out_dir = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("out/snapshots"));
+        let lib_dir = args
+            .iter()
+            .position(|a| a == "--library")
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from);
+        return run_sim_snapshots(out_dir, lib_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        return run_kobo(&args);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!(
+            "Eidolon on macOS runs via simulator. Generating visual snapshots to out/snapshots ..."
+        );
+        run_sim_snapshots(PathBuf::from("out/snapshots"), None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_kobo(args: &[String]) -> Result<()> {
+    use eidolon_kobo::{KoboDisplay, KoboInput, KoboSystem};
+
+    let data_dir = PathBuf::from("/mnt/onboard/.adds/eidolon");
+    let db_path = data_dir.join("library.db");
+    let thumb_dir = data_dir.join("thumbs");
+    let books_root = PathBuf::from("/mnt/onboard");
+
+    let mut display = KoboDisplay::open()?;
+    let info = display.device_info();
+    let mut input = KoboInput::discover(info.width, info.height)?;
+    let mut sys = KoboSystem::new();
+
+    let db = LibraryDb::open(&db_path)?;
+    let _stats = scan_directory(&books_root, &thumb_dir, &db)?;
+    if args.iter().any(|a| a == "--demo") {
+        db.seed_demo_books()?;
+    }
+
+    let mut app = EidolonApp::new(info, sys.status(), input.probe_summary(), &db)?;
+    app.render_and_flush(&mut display)?;
+
+    loop {
+        if let Some(ev) = input.poll_event(Duration::from_millis(250))? {
+            if app.handle_event(ev, &db, &mut display, &mut sys)? == AppSignal::ExitToNickel {
+                break;
+            }
+            app.render_and_flush(&mut display)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn run_sim_snapshots(out_dir: PathBuf, lib_dir: Option<PathBuf>) -> Result<()> {
+    let mut display = SimDisplay::default();
+    let input = SimInput::default();
+    let mut sys = SimSystem::default();
+
+    let db = LibraryDb::open_in_memory()?;
+    if let Some(ref root) = lib_dir {
+        let thumb_dir = out_dir.join("thumbs");
+        let stats = scan_directory(root, &thumb_dir, &db)?;
+        println!(
+            "Scanned {}: indexed={}, skipped={}, failed={}",
+            root.display(),
+            stats.indexed,
+            stats.skipped_unchanged,
+            stats.failed
+        );
+    }
+    if db.count()? == 0 {
+        db.seed_demo_books()?;
+    }
+
+    let mut app = EidolonApp::new(
+        display.device_info(),
+        sys.status(),
+        input.probe_summary(),
+        &db,
+    )?;
+
+    // 1. Library Grid View
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("01_library_grid.png"))?;
+
+    // 2. Library List View
+    app.apply_action(Action::ToggleViewMode, &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("02_library_list.png"))?;
+
+    // Back to Grid + open Quick Controls Drawer
+    app.apply_action(Action::ToggleViewMode, &db, &mut display, &mut sys)?;
+    app.apply_action(Action::ToggleQuickDrawer, &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("03_quick_drawer.png"))?;
+
+    // 4. Book Detail Modal
+    app.apply_action(Action::CloseOverlay, &db, &mut display, &mut sys)?;
+    app.apply_action(Action::OpenBook(0), &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("04_book_detail.png"))?;
+
+    // 5. Search Keyboard Overlay
+    app.apply_action(Action::CloseOverlay, &db, &mut display, &mut sys)?;
+    app.apply_action(Action::OpenSearch, &db, &mut display, &mut sys)?;
+    for ch in ['d', 'u', 'n'] {
+        app.apply_action(Action::SearchKey(ch), &db, &mut display, &mut sys)?;
+    }
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("05_search_keyboard.png"))?;
+    app.apply_action(Action::SearchClear, &db, &mut display, &mut sys)?;
+    app.apply_action(Action::CloseOverlay, &db, &mut display, &mut sys)?;
+
+    // 6. Hardware Probe & Refresh Speed Benchmark + simulated MPP Stylus stroke
+    app.apply_action(Action::SwitchScreen(Screen::Bench), &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    app.apply_action(
+        Action::BenchRefresh(RefreshMode::FastA2),
+        &db,
+        &mut display,
+        &mut sys,
+    )?;
+    let stroke_pts = [
+        (160, 1480, TouchPhase::Down),
+        (320, 1390, TouchPhase::Move),
+        (520, 1520, TouchPhase::Move),
+        (760, 1410, TouchPhase::Move),
+        (1040, 1560, TouchPhase::Move),
+        (1220, 1440, TouchPhase::Up),
+    ];
+    for (x, y, phase) in stroke_pts {
+        app.handle_event(
+            InputEvent::Stylus(StylusEvent {
+                x,
+                y,
+                pressure: 2400,
+                side_button: false,
+                eraser: false,
+                phase,
+            }),
+            &db,
+            &mut display,
+            &mut sys,
+        )?;
+    }
+    display.save_png(&out_dir.join("06_hardware_bench.png"))?;
+
+    // 7. Notes Preview
+    app.apply_action(Action::SwitchScreen(Screen::Notes), &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("07_notes_preview.png"))?;
+
+    // 8. Addons Preview
+    app.apply_action(Action::SwitchScreen(Screen::Addons), &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("08_addons_preview.png"))?;
+
+    println!(
+        "Generated 8 snapshots in {} ({} total display flushes recorded).",
+        out_dir.display(),
+        display.history.len()
+    );
+    Ok(())
+}
