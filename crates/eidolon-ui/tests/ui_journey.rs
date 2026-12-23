@@ -1,0 +1,140 @@
+use eidolon_hal::{
+    Button, Display, InputEvent, InputSource, RefreshMode, StylusEvent, SystemControl, TouchPhase,
+};
+use eidolon_library::{LibraryDb, ShelfKind};
+use eidolon_sim::{SimDisplay, SimInput, SimSystem};
+use eidolon_ui::{Action, AppSignal, EidolonApp, LibraryViewMode, Overlay, Screen};
+
+fn setup() -> (EidolonApp, LibraryDb, SimDisplay, SimSystem) {
+    let db = LibraryDb::open_in_memory().unwrap();
+    db.seed_demo_books().unwrap();
+    let display = SimDisplay::default();
+    let input = SimInput::default();
+    let sys = SimSystem::default();
+    let app = EidolonApp::new(
+        display.device_info(),
+        sys.status(),
+        input.probe_summary(),
+        &db,
+    )
+    .unwrap();
+    (app, db, display, sys)
+}
+
+#[test]
+fn shelf_filtering_search_and_physical_buttons_work() {
+    let (mut app, db, mut display, mut sys) = setup();
+    app.render_and_flush(&mut display).unwrap();
+    assert_eq!(app.books.len(), 12);
+    assert_eq!(app.page, 0);
+    assert_eq!(app.total_pages(), 2);
+
+    // Physical PageNext flips library page
+    app.handle_event(InputEvent::ButtonDown(Button::PageNext), &db, &mut display, &mut sys)
+        .unwrap();
+    app.render_and_flush(&mut display).unwrap();
+    assert_eq!(app.page, 1);
+
+    // Filter down to Manga shelf
+    app.apply_action(Action::SelectShelf(ShelfKind::Manga), &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.books.len(), 6);
+    assert_eq!(app.page, 0);
+
+    // Search keyboard filters live
+    app.apply_action(Action::SelectShelf(ShelfKind::All), &db, &mut display, &mut sys)
+        .unwrap();
+    for ch in ['v', 'a', 'g'] {
+        app.apply_action(Action::SearchKey(ch), &db, &mut display, &mut sys)
+            .unwrap();
+    }
+    assert_eq!(app.books.len(), 1);
+    assert_eq!(app.books[0].title, "Vagabond Vol. 01");
+}
+
+#[test]
+fn quick_drawer_controls_and_exit_signal() {
+    let (mut app, db, mut display, mut sys) = setup();
+    app.apply_action(Action::ToggleQuickDrawer, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.overlay, Overlay::QuickDrawer);
+
+    let before_b = sys.status().frontlight_brightness;
+    app.apply_action(Action::AdjustBrightness(20), &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(sys.status().frontlight_brightness, (before_b + 20).min(100));
+
+    app.apply_action(Action::ToggleWifi, &db, &mut display, &mut sys)
+        .unwrap();
+    assert!(sys.status().wifi_enabled);
+
+    let sig = app
+        .apply_action(Action::ExitToNickel, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(sig, AppSignal::ExitToNickel);
+}
+
+#[test]
+fn bench_and_stylus_use_partial_fast_a2_refreshes() {
+    let (mut app, db, mut display, mut sys) = setup();
+    app.apply_action(Action::SwitchScreen(Screen::Bench), &db, &mut display, &mut sys)
+        .unwrap();
+    app.render_and_flush(&mut display).unwrap();
+
+    let count_before = display.history.len();
+    app.apply_action(
+        Action::BenchRefresh(RefreshMode::FastA2),
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    let patch_flush = display.history[count_before];
+    assert_eq!(patch_flush.mode, RefreshMode::FastA2);
+    assert!(patch_flush.region.area() < (1440 * 1920) / 3);
+
+    // Draw a short MPP stylus stroke and verify minimal dirty rect + A2 waveform
+    let before_stroke = display.history.len();
+    app.handle_event(
+        InputEvent::Stylus(StylusEvent {
+            x: 300,
+            y: 1400,
+            pressure: 2000,
+            side_button: false,
+            eraser: false,
+            phase: TouchPhase::Down,
+        }),
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    app.handle_event(
+        InputEvent::Stylus(StylusEvent {
+            x: 360,
+            y: 1440,
+            pressure: 2400,
+            side_button: false,
+            eraser: false,
+            phase: TouchPhase::Move,
+        }),
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    let stroke_flush = *display.history.last().unwrap();
+    assert!(display.history.len() > before_stroke);
+    assert_eq!(stroke_flush.mode, RefreshMode::FastA2);
+    assert!(stroke_flush.region.w < 120 && stroke_flush.region.h < 120);
+}
+
+#[test]
+fn view_mode_toggle_switches_grid_and_list() {
+    let (mut app, db, mut display, mut sys) = setup();
+    assert_eq!(app.view_mode, LibraryViewMode::Grid);
+    app.apply_action(Action::ToggleViewMode, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.view_mode, LibraryViewMode::List);
+    assert_eq!(app.items_per_page(), 9);
+}

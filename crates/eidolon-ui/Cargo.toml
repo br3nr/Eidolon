@@ -1,0 +1,14 @@
+[package]
+name = "eidolon-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+eidolon-gfx = { path = "../eidolon-gfx" }
+eidolon-hal = { path = "../eidolon-hal" }
+eidolon-library = { path = "../eidolon-library" }
+
+[dev-dependencies]
+eidolon-sim = { path = "../eidolon-sim" }
