@@ -200,9 +200,9 @@ impl SystemControl for SimSystem {
         Ok(())
     }
 
-    fn request_sleep(&mut self) -> Result<()> {
+    fn request_sleep(&mut self) -> Result<bool> {
         self.sleep_requests += 1;
-        Ok(())
+        Ok(false)
     }
 
     fn local_ip(&self) -> Option<String> {

@@ -181,16 +181,51 @@ impl SystemControl for KoboSystem {
         None
     }
 
-    fn request_sleep(&mut self) -> Result<()> {
-        // Turn off frontlight before entering suspend-to-RAM, then restore on wake.
-        let prev_b = self.status.frontlight_brightness;
-        let prev_w = self.status.frontlight_warmth;
-        self.write_frontlight_raw(0, prev_w);
-        let _ = fs::write("/sys/power/state", "mem");
-        // Resumes here after power button / magnetic cover wake!
-        self.write_frontlight_raw(prev_b, prev_w);
-        self.refresh_telemetry();
-        Ok(())
+    fn request_sleep(&mut self) -> Result<bool> {
+        use std::time::{Duration, SystemTime};
+
+        // 1. Tell Kobo's NTX/Sunxi kernel to prepare subsystems (touch/EPDC) for deep suspend.
+        let has_extended = Path::new("/sys/power/state-extended").exists();
+        if has_extended {
+            if let Err(err) = fs::write("/sys/power/state-extended", "1") {
+                eprintln!("[eidolon] suspend: state-extended=1 failed: {err}");
+                return Ok(false);
+            }
+        }
+
+        // 2. Sync storage and let power-button release / touch IRQs & EPDC settle (~1.2s).
+        let _ = Command::new("sync").status();
+        std::thread::sleep(Duration::from_millis(1200));
+
+        // 3. Enter suspend-to-RAM. Use SystemTime (RTC-backed) because CLOCK_MONOTONIC
+        //    pauses during Linux `mem` suspend.
+        let t_wall = SystemTime::now();
+        let write_res = fs::write("/sys/power/state", "mem");
+
+        // 4. Always clear state-extended on resume or error.
+        if has_extended {
+            let _ = fs::write("/sys/power/state-extended", "0");
+        }
+
+        let elapsed = t_wall.elapsed().unwrap_or(Duration::ZERO);
+        match write_res {
+            Ok(()) => {
+                eprintln!(
+                    "[eidolon] suspend resumed cleanly after {:.1}s",
+                    elapsed.as_secs_f64()
+                );
+                self.refresh_telemetry();
+                // Only treat as a real user wake if we actually stayed suspended >= 1s;
+                // otherwise stay safely on the Sleep lock screen until Power is pressed.
+                Ok(elapsed >= Duration::from_secs(1))
+            }
+            Err(err) => {
+                eprintln!(
+                    "[eidolon] suspend aborted by kernel ({err}); staying on lock screen"
+                );
+                Ok(false)
+            }
+        }
     }
 }
 

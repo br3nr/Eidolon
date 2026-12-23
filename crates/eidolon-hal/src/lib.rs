@@ -135,6 +135,8 @@ pub enum Button {
     PageNext,
     PagePrev,
     Power,
+    /// Magnetic sleep cover opened (wakes from Sleep; ignored while awake).
+    Wake,
     Home,
     Back,
 }
@@ -260,7 +262,10 @@ pub trait SystemControl {
     fn status(&self) -> SystemStatus;
     fn set_frontlight(&mut self, brightness: u8, warmth: u8) -> Result<()>;
     fn set_wifi(&mut self, enabled: bool) -> Result<()>;
-    fn request_sleep(&mut self) -> Result<()>;
+    /// Enter hardware suspend-to-RAM. Returns `Ok(true)` if the device actually
+    /// suspended and later resumed from hardware wake, or `Ok(false)` if running
+    /// in simulator or the kernel aborted suspend early (so UI should stay locked).
+    fn request_sleep(&mut self) -> Result<bool>;
     /// Current LAN IPv4 address (e.g. `192.168.1.42`) when Wi-Fi is connected.
     fn local_ip(&self) -> Option<String> {
         None

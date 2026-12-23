@@ -186,9 +186,11 @@ impl KoboInput {
 
         match ev.kind {
             EV_SW if ev.code == SW_LID => {
-                // Magnetic sleep cover closed -> request sleep
+                // Magnetic sleep cover: 1 = closed (sleep), 0 = opened (wake)
                 if ev.value == 1 {
                     self.pending.push_back(InputEvent::ButtonDown(Button::Power));
+                } else if ev.value == 0 {
+                    self.pending.push_back(InputEvent::ButtonDown(Button::Wake));
                 }
             }
             EV_KEY => match ev.code {

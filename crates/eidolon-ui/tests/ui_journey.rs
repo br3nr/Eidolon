@@ -142,6 +142,7 @@ fn view_mode_toggle_switches_grid_and_list() {
 #[test]
 fn sleep_screen_enters_and_wakes_cleanly() {
     let (mut app, db, mut display, mut sys) = setup();
+    let initial_brightness = app.system_status.frontlight_brightness;
     // Enable Wi-Fi first to confirm sleep automatically powers down the radio.
     app.apply_action(Action::ToggleWifi, &db, &mut display, &mut sys)
         .unwrap();
@@ -152,8 +153,23 @@ fn sleep_screen_enters_and_wakes_cleanly() {
     assert_eq!(app.screen, Screen::Sleep);
     assert_eq!(sys.sleep_requests, 1);
     assert!(!app.system_status.wifi_enabled);
+    assert_eq!(app.system_status.frontlight_brightness, 0);
 
-    // Pressing power button wakes back to Library
+    // Accidental screen taps must NOT wake a locked e-reader
+    app.handle_event(
+        InputEvent::Touch {
+            x: 500,
+            y: 500,
+            phase: TouchPhase::Up,
+        },
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    assert_eq!(app.screen, Screen::Sleep);
+
+    // Pressing power button wakes back to Library and restores frontlight brightness
     app.handle_event(
         InputEvent::ButtonDown(Button::Power),
         &db,
@@ -162,6 +178,7 @@ fn sleep_screen_enters_and_wakes_cleanly() {
     )
     .unwrap();
     assert_eq!(app.screen, Screen::Library);
+    assert_eq!(app.system_status.frontlight_brightness, initial_brightness);
 }
 
 #[test]

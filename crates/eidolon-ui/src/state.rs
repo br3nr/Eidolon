@@ -173,6 +173,8 @@ pub struct EidolonApp {
     pub settings: UserSettings,
     settings_path: Option<PathBuf>,
     sleep_return_screen: Screen,
+    sleep_saved_brightness: Option<u8>,
+    sleep_ignore_power_until: Option<Instant>,
     usb_was_connected: bool,
     usb_prompt_dismissed: bool,
     pub reader: Option<BookSession>,
@@ -253,6 +255,8 @@ impl EidolonApp {
             settings: UserSettings::default(),
             settings_path: None,
             sleep_return_screen: Screen::Library,
+            sleep_saved_brightness: None,
+            sleep_ignore_power_until: None,
             usb_was_connected: system_status.usb_connected,
             usb_prompt_dismissed: false,
             reader: None,
@@ -370,8 +374,11 @@ impl EidolonApp {
         self.books.first().cloned()
     }
 
-    /// Render the book-cover sleep screen, flush with a clean GC16 pass, suspend
-    /// the device, and seamlessly restore the prior screen upon wake.
+    /// Render the book-cover sleep screen, power down frontlight & Wi-Fi, flush
+    /// with a clean GC16 pass, and request Kobo hardware suspend-to-RAM.
+    /// If hardware suspend returns cleanly after real sleep, wakes automatically;
+    /// if the kernel aborts suspend (e.g. while charging on USB), stays locked on
+    /// `Screen::Sleep` with frontlight off until the Power button or cover wakes it.
     pub fn enter_sleep(
         &mut self,
         display: &mut dyn Display,
@@ -385,23 +392,43 @@ impl EidolonApp {
             let _ = sys.set_wifi(false);
             self.system_status = sys.status();
         }
+        self.wifi_server_active = false;
+        self.wifi_server_info = None;
+
+        // Save current brightness and turn off the frontlight while locked/asleep.
+        if self.sleep_saved_brightness.is_none() {
+            self.sleep_saved_brightness = Some(self.system_status.frontlight_brightness);
+        }
+        let warmth = self.system_status.frontlight_warmth;
+        let _ = sys.set_frontlight(0, warmth);
+        self.system_status = sys.status();
+
         self.overlay = Overlay::None;
         self.screen = Screen::Sleep;
         self.force_redraw(RefreshMode::FullClear);
         self.render_and_flush(display)?;
 
-        // Blocks on real Kobo hardware until power button / cover wake; returns immediately in sim.
-        sys.request_sleep()?;
-
-        // On real Linux Kobo hardware, waking returns directly to the previous screen.
-        #[cfg(target_os = "linux")]
-        {
-            self.screen = self.sleep_return_screen;
-            self.system_status = sys.status();
-            self.force_redraw(RefreshMode::FullClear);
+        // Blocks on real Kobo hardware until power button / cover wake; returns Ok(false)
+        // in simulator or if kernel aborts suspend early (stay safely on lock screen!).
+        let resumed_from_hw = sys.request_sleep()?;
+        if resumed_from_hw {
+            self.wake_from_sleep(sys);
             self.render_and_flush(display)?;
         }
         Ok(())
+    }
+
+    pub fn wake_from_sleep(&mut self, sys: &mut dyn SystemControl) {
+        if let Some(prev_b) = self.sleep_saved_brightness.take() {
+            let warmth = self.system_status.frontlight_warmth;
+            let _ = sys.set_frontlight(prev_b, warmth);
+        }
+        self.screen = self.sleep_return_screen;
+        self.system_status = sys.status();
+        // Suppress any buffered wake Power-button press for 900ms so waking cannot
+        // immediately re-trigger sleep.
+        self.sleep_ignore_power_until = Some(Instant::now() + Duration::from_millis(900));
+        self.force_redraw(RefreshMode::FullClear);
     }
 
     pub fn items_per_page(&self) -> usize {
@@ -509,9 +536,8 @@ impl EidolonApp {
         if self.screen == Screen::Sleep {
             match event {
                 InputEvent::Quit => return Ok(AppSignal::ExitToNickel),
-                InputEvent::ButtonDown(_) | InputEvent::Touch { phase: TouchPhase::Up, .. } => {
-                    self.screen = self.sleep_return_screen;
-                    self.force_redraw(RefreshMode::FullClear);
+                InputEvent::ButtonDown(Button::Power | Button::Wake) => {
+                    self.wake_from_sleep(sys);
                 }
                 _ => {}
             }
@@ -759,7 +785,16 @@ impl EidolonApp {
             Button::PagePrev => self.apply_action(Action::PrevPage, db, display, sys),
             Button::Home => self.apply_action(Action::SwitchScreen(Screen::Library), db, display, sys),
             Button::Back => self.apply_action(Action::CloseOverlay, db, display, sys),
-            Button::Power => self.apply_action(Action::Sleep, db, display, sys),
+            Button::Wake => Ok(AppSignal::Continue),
+            Button::Power => {
+                if self
+                    .sleep_ignore_power_until
+                    .is_some_and(|until| Instant::now() < until)
+                {
+                    return Ok(AppSignal::Continue);
+                }
+                self.apply_action(Action::Sleep, db, display, sys)
+            }
         }
     }
 
