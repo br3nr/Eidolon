@@ -26,24 +26,25 @@
 * Build a safe **NickelMenu launcher** (`launch.sh` + `nickel.sh`) that stops `nickel`, locks Sunxi Portrait orientation, launches `eidolon`, and restores `nickel` cleanly on exit.
 * Live **Hardware Bench** screen verifying `A2`/`DU`/`GL16`/`GC16` partial updates and `/dev/input/event*` touch, page button, and MPP 2.0 stylus mappings.
 
-### Phase 1 — Ultra-Fast UI Shell (shadcn Lyra) & Library Gallery ✅
-* Full-replacement **shadcn Lyra** UI (`0px` boxy geometry, JetBrains Mono UI chrome, Atkinson Hyperlegible reading copy, composable `crates/eidolon-ui/src/components/`).
-* Cover grid & list views, shelves (`All`, `Reading`, `Books`, `Manga`), sorting, live on-screen search keyboard, Book Detail dialog, and Quick Controls drawer (frontlight, warmth, Wi-Fi, Full Flash, Sleep, Exit -> Nickel).
+### Phase 1 — Ultra-Fast Paper & Ink UI Shell & Library Gallery ✅
+* Full-replacement **Paper & Ink editorial stationery** UI (generous paper whitespace, 1px graphite hairlines, Newsreader serif titles & prose, Atkinson Hyperlegible calm UI controls, JetBrains Mono tabular numerals, composable `crates/eidolon-ui/src/components/`).
+* Covers & Index ledger views, shelves (`All`, `Reading`, `Books`, `Manga`), sorting, live on-screen search keyboard, Book Detail colophon sheet, and Device Controls vellum sheet (frontlight, ComfortLight warmth, Wi-Fi, auto-sleep, Clear screen, Rest/Sleep, Return to Nickel).
 * SQLite metadata store + instant boot from cache with background `/mnt/onboard` scanning and pre-dithered raw `.gray8` thumbnails for EPUB & CBZ.
 
 ### Phase 2 — Blazing-Fast Reader Engine (Books + Embedded Manga Pipeline) ✅
-* **EPUB & Text Reader (`eidolon-reader`):** Real EPUB spine/TOC parser, deterministic paginator, Lyra HUD & TOC jump drawer, font size & margin controls, and `N±1` lookahead bitmap caching with automatic progress persistence.
+* **EPUB & Text Reader (`eidolon-reader`):** Real EPUB spine/TOC parser, deterministic Newsreader serif paginator, paper-strip Reader HUD & Contents/Bookmarks drawer, font size & margin controls, and `N±1` lookahead bitmap caching with automatic progress persistence.
 * **Embedded KCC-Style Manga Engine (`eidolon-reader::manga`):** Native Rust CBZ pipeline with natural numeric sorting, white-margin auto-crop, RTL/LTR double-page spread detection & splitting, precomputed gamma LUT, `1440×1920` resize, Floyd-Steinberg 4-bit & Atkinson 1-bit dithering, and background lookahead pre-processing.
 
 ### Phase 3 — Low-Latency Stylus Note-Taking Studio ✅
-* **Vector Notes Studio (`eidolon-notes`):** Persistent SQLite notebooks & compact binary pressure-sensitive stroke storage (`6 bytes/pt`).
-* Direct-to-framebuffer `FastA2` stroke blitting inside minimal dirty bounding boxes, automatic MPP 2.0 eraser support, 5 templates (`Cornell`, `DotGrid`, `Ruled`, `Grid`, `Blank`), pen/marker/eraser tools, multi-page navigation, Undo/Clear, and clean `.svg` export.
+* **Vector Notes Studio (`eidolon-notes`):** Persistent SQLite notebooks with Notebook Picker & `+ New Notebook`, and compact binary pressure-sensitive stroke storage (`6 bytes/pt`).
+* Direct-to-framebuffer `FastA2` stroke blitting inside minimal dirty bounding boxes, automatic MPP 2.0 eraser support, 5 fine-stationery templates (`Grid`, `Dots`, `Ruled`, `Margin`, `Blank`), Fine/Pen/Brush/Eraser tools, multi-page navigation, Undo/Clear, and clean `.svg` export.
 
 ### Phase 4 — Stremio-Style Provider Addons & OPDS ✅
 * **OPDS 1.2 & HTTP Addon Engine (`eidolon-addons`):** Built-in OPDS 1.2 Atom XML feed parser plus stateless Stremio-style `manifest.json` HTTP JSON protocol (`docs/addon-protocol.md`) powered by pure-Rust `ureq` + `rustls`.
-* Interactive **Addons & Catalog Browser** with persistent `addons.json` registry and one-tap streaming download + automatic SQLite library indexing.
+* Interactive **Catalogs** ledger with persistent `addons.json` registry and one-tap streaming download + automatic SQLite library indexing.
 
-### Phase 5 — Daily-Driver Polish (Next)
-* Book-cover sleep screen, magnetic sleep cover Hall-effect sensor handling, deep suspend/wake, and Wi-Fi auto-sleep.
-* Native PDF rendering backend (e.g., MuPDF FFI) + inline stylus margin annotations directly on top of EPUB/CBZ pages.
-* Wi-Fi SSH dev-deploy workflow (`scripts/deploy-ssh.sh`) and optional boot-direct mode once battle-tested via NickelMenu.
+### Phase 5 — Daily-Driver Polish ✅
+* **Book-Cover Sleep Screen & Power Management:** Double-hairline framed sleep cover with current book artwork & progress, magnetic cover (`SW_LID`) & power-button deep suspend/wake with frontlight power-down/restore, configurable idle auto-sleep timer, and Wi-Fi battery auto-sleep.
+* **Bookmarks & Inline Stylus Margin Annotations:** SQLite per-book bookmarks with subtle ribbon marker and Contents drawer tab, plus live `FastA2` MPP 2.0 stylus ink written directly on EPUB & CBZ pages and persisted in `notes.db`.
+* **Persistent Settings & Dev Ergonomics:** `settings.json` persistence, Kobo Sage Elan touch swap/mirror calibration + Touch Crosshair Calibration Pad, `launch.sh` session log rotation, and Wi-Fi SSH dev-deploy (`scripts/deploy-ssh.sh`).
+* *Future optional follow-on:* Native PDF rasterizer (MuPDF C FFI) and optional boot-direct mode once battle-tested via NickelMenu.
