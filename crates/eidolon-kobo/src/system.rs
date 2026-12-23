@@ -1,4 +1,5 @@
-//! Kobo Sage sysfs controls for ComfortLight PRO frontlight, battery, Wi-Fi, and sleep.
+//! Kobo Sage sysfs controls for ComfortLight PRO frontlight, battery, Wi-Fi,
+//! and deep suspend (`mem`) with clean frontlight save/restore.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,8 @@ use eidolon_hal::{SystemControl, SystemStatus};
 pub struct KoboSystem {
     status: SystemStatus,
     white_led: Option<PathBuf>,
-    amber_led: Option<PathBuf>,
+    warmth_mixer: Option<PathBuf>,
+    warmth_is_0_to_10: bool,
 }
 
 impl KoboSystem {
@@ -21,15 +23,25 @@ impl KoboSystem {
             "/sys/class/leds/GLED/brightness",
             "/sys/class/backlight/backlight/brightness",
         ]);
-        let amber_led = find_first_existing(&[
-            "/sys/class/leds/RLED/brightness",
-            "/sys/class/leds/tlc5947_warm/brightness",
-        ]);
+        // Kobo Sage (cadmus) ComfortLight PRO warmth mixer (0..=10 scale)
+        let sage_mixer = PathBuf::from("/sys/class/leds/aw99703-bl_FL1/color");
+        let (warmth_mixer, warmth_is_0_to_10) = if sage_mixer.exists() {
+            (Some(sage_mixer), true)
+        } else {
+            (
+                find_first_existing(&[
+                    "/sys/class/leds/RLED/brightness",
+                    "/sys/class/leds/tlc5947_warm/brightness",
+                ]),
+                false,
+            )
+        };
 
         let mut sys = Self {
             status: SystemStatus::default(),
             white_led,
-            amber_led,
+            warmth_mixer,
+            warmth_is_0_to_10,
         };
         sys.refresh_telemetry();
         sys
@@ -51,8 +63,44 @@ impl KoboSystem {
             self.status.charging = st.eq_ignore_ascii_case("charging");
         }
 
+        if let Some(b) = self
+            .white_led
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+        {
+            self.status.frontlight_brightness = b.min(100);
+        }
+
+        if let Some(w_raw) = self
+            .warmth_mixer
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+        {
+            self.status.frontlight_warmth = if self.warmth_is_0_to_10 {
+                (w_raw.min(10)) * 10
+            } else {
+                w_raw.min(100)
+            };
+        }
+
         if let Some(oper) = read_string_sysfs(&["/sys/class/net/wlan0/operstate"]) {
             self.status.wifi_enabled = oper.eq_ignore_ascii_case("up");
+        }
+    }
+
+    fn write_frontlight_raw(&self, brightness: u8, warmth: u8) {
+        if let Some(ref path) = self.white_led {
+            let _ = fs::write(path, format!("{}\n", brightness.min(100)));
+        }
+        if let Some(ref path) = self.warmth_mixer {
+            let val = if self.warmth_is_0_to_10 {
+                ((u16::from(warmth.min(100)) + 5) / 10).min(10) as u8
+            } else {
+                warmth.min(100)
+            };
+            let _ = fs::write(path, format!("{val}\n"));
         }
     }
 }
@@ -72,6 +120,9 @@ impl SystemControl for KoboSystem {
         ]) {
             copy.battery_percent = cap.min(100);
         }
+        if let Some(st) = read_string_sysfs(&["/sys/class/power_supply/battery/status"]) {
+            copy.charging = st.eq_ignore_ascii_case("charging");
+        }
         copy
     }
 
@@ -80,13 +131,7 @@ impl SystemControl for KoboSystem {
         let w = warmth.min(100);
         self.status.frontlight_brightness = b;
         self.status.frontlight_warmth = w;
-
-        if let Some(ref path) = self.white_led {
-            let _ = fs::write(path, format!("{b}\n"));
-        }
-        if let Some(ref path) = self.amber_led {
-            let _ = fs::write(path, format!("{w}\n"));
-        }
+        self.write_frontlight_raw(b, w);
         Ok(())
     }
 
@@ -98,7 +143,14 @@ impl SystemControl for KoboSystem {
     }
 
     fn request_sleep(&mut self) -> Result<()> {
+        // Turn off frontlight before entering suspend-to-RAM, then restore on wake.
+        let prev_b = self.status.frontlight_brightness;
+        let prev_w = self.status.frontlight_warmth;
+        self.write_frontlight_raw(0, prev_w);
         let _ = fs::write("/sys/power/state", "mem");
+        // Resumes here after power button / magnetic cover wake!
+        self.write_frontlight_raw(prev_b, prev_w);
+        self.refresh_telemetry();
         Ok(())
     }
 }

@@ -1,8 +1,9 @@
 //! Kobo Sage (N778 / Allwinner B300 Sunxi) hardware backend for Eidolon.
 //!
-//! Compiles with full FBInk + Linux `evdev` + sysfs support on Linux targets and
-//! cleanly exposes a lightweight compile-checked stub on macOS so `cargo test --workspace`
-//! always works natively on developer machines.
+//! Includes a platform-independent coordinate transform module (`coords`) so
+//! Kobo Sage touch/stylus axis mapping is unit-tested natively on macOS too.
+
+pub mod coords;
 
 #[cfg(target_os = "linux")]
 pub mod display;
