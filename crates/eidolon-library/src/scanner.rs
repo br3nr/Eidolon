@@ -1,0 +1,499 @@
+//! Filesystem scanner, EPUB metadata/cover parser, and CBZ manga cover extractor.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use anyhow::Result;
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use zip::ZipArchive;
+
+use crate::db::{BookFormat, BookRecord, LibraryDb, ShelfKind};
+use crate::thumb::build_and_cache_thumbnail;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ScanStats {
+    pub indexed: usize,
+    pub skipped_unchanged: usize,
+    pub failed: usize,
+}
+
+/// Recursively scan `root` for EPUB, CBZ, PDF, and TXT files, indexing new or
+/// modified entries into `db` and pre-generating raw grayscale cover thumbnails.
+pub fn scan_directory(root: &Path, thumb_cache_dir: &Path, db: &LibraryDb) -> Result<ScanStats> {
+    let mut stats = ScanStats::default();
+    if !root.exists() {
+        return Ok(stats);
+    }
+    walk_dir(root, thumb_cache_dir, db, &mut stats)?;
+    Ok(stats)
+}
+
+fn walk_dir(
+    dir: &Path,
+    thumb_cache_dir: &Path,
+    db: &LibraryDb,
+    stats: &mut ScanStats,
+) -> Result<()> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        // Skip hidden Kobo system folders (.kobo, .adds) and macOS AppleDouble junk (._*)
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            walk_dir(&path, thumb_cache_dir, db, stats)?;
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let Some(format) = BookFormat::from_extension(ext) else {
+            continue;
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let file_size = meta.len();
+
+        if let Ok(Some((prev_mtime, prev_size))) = db.file_fingerprint(&path) {
+            if prev_mtime == mtime && prev_size == file_size {
+                stats.skipped_unchanged += 1;
+                continue;
+            }
+        }
+
+        match index_single_file(&path, format, file_size, mtime, thumb_cache_dir) {
+            Ok(record) => {
+                if db.upsert_book(&record).is_ok() {
+                    stats.indexed += 1;
+                } else {
+                    stats.failed += 1;
+                }
+            }
+            Err(_) => {
+                stats.failed += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn index_single_file(
+    path: &Path,
+    format: BookFormat,
+    file_size: u64,
+    mtime: i64,
+    thumb_cache_dir: &Path,
+) -> Result<BookRecord> {
+    let fallback_title = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().replace(['_', '.'], " "))
+        .unwrap_or_else(|| "Untitled".to_string());
+
+    let mut title = fallback_title;
+    let mut author = "Unknown Author".to_string();
+    let mut cover_bytes: Option<Vec<u8>> = None;
+
+    match format {
+        BookFormat::Epub => {
+            if let Ok(meta) = extract_epub_metadata(path) {
+                if let Some(t) = meta.title {
+                    title = t;
+                }
+                if let Some(a) = meta.author {
+                    author = a;
+                }
+                cover_bytes = meta.cover_bytes;
+            }
+        }
+        BookFormat::Cbz => {
+            if let Ok(bytes) = extract_cbz_cover(path) {
+                cover_bytes = bytes;
+            }
+        }
+        BookFormat::Pdf | BookFormat::Txt => {}
+    }
+
+    let thumb_path = cover_bytes.and_then(|bytes| {
+        let key = simple_hash_key(path);
+        build_and_cache_thumbnail(&bytes, thumb_cache_dir, &key).ok()
+    });
+
+    let shelf = if format == BookFormat::Cbz {
+        ShelfKind::Manga.db_tag().to_string()
+    } else {
+        ShelfKind::Books.db_tag().to_string()
+    };
+
+    Ok(BookRecord {
+        id: 0,
+        path: path.to_path_buf(),
+        title,
+        author,
+        format,
+        shelf,
+        file_size,
+        mtime,
+        progress: 0.0,
+        current_page: 0,
+        total_pages: 0,
+        last_opened: 0,
+        thumb_path,
+    })
+}
+
+fn simple_hash_key(path: &Path) -> String {
+    // FNV-1a 64-bit hash for deterministic, collision-resistant cache filenames.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in path.to_string_lossy().as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+struct ExtractedEpub {
+    title: Option<String>,
+    author: Option<String>,
+    cover_bytes: Option<Vec<u8>>,
+}
+
+fn extract_epub_metadata(path: &Path) -> Result<ExtractedEpub> {
+    let file = File::open(path)?;
+    let mut zip = ZipArchive::new(file)?;
+
+    // 1. Locate OPF path from META-INF/container.xml
+    let container_xml = read_zip_string(&mut zip, "META-INF/container.xml")?;
+    let opf_path = parse_container_opf(&container_xml)
+        .ok_or_else(|| anyhow::anyhow!("missing rootfile in container.xml"))?;
+
+    let opf_dir = Path::new(&opf_path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let opf_xml = read_zip_string(&mut zip, &opf_path)?;
+    let (title, author, cover_href) = parse_opf(&opf_xml);
+
+    let cover_bytes = cover_href.and_then(|href| {
+        let joined = join_zip_path(&opf_dir, &href);
+        read_zip_bytes(&mut zip, &joined).ok()
+    });
+
+    Ok(ExtractedEpub {
+        title,
+        author,
+        cover_bytes,
+    })
+}
+
+fn read_zip_string(zip: &mut ZipArchive<File>, name: &str) -> Result<String> {
+    let mut entry = zip.by_name(name)?;
+    let mut s = String::new();
+    entry.read_to_string(&mut s)?;
+    Ok(s)
+}
+
+fn read_zip_bytes(zip: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>> {
+    let mut entry = zip.by_name(name)?;
+    let mut buf = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
+    entry.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn join_zip_path(dir: &Path, href: &str) -> String {
+    let joined: PathBuf = if dir.as_os_str().is_empty() {
+        PathBuf::from(href)
+    } else {
+        dir.join(href)
+    };
+    joined.to_string_lossy().replace('\\', "/")
+}
+
+fn parse_container_opf(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.name().as_ref().ends_with(b"rootfile") => {
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == b"full-path" {
+                        return Some(String::from_utf8_lossy(&attr.value).into_owned());
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    None
+}
+
+fn parse_opf(xml: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut in_title = false;
+    let mut in_creator = false;
+
+    let mut title: Option<String> = None;
+    let mut author: Option<String> = None;
+    let mut cover_id: Option<String> = None;
+    let mut cover_href_direct: Option<String> = None;
+    let mut manifest: HashMap<String, String> = HashMap::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = e.name();
+                let local = local_name(name.as_ref());
+                if local == b"title" {
+                    in_title = true;
+                } else if local == b"creator" {
+                    in_creator = true;
+                } else if local == b"item" {
+                    inspect_manifest_item(&e, &mut manifest, &mut cover_href_direct);
+                } else if local == b"meta" {
+                    inspect_cover_meta(&e, &mut cover_id);
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let name = e.name();
+                let local = local_name(name.as_ref());
+                if local == b"item" {
+                    inspect_manifest_item(&e, &mut manifest, &mut cover_href_direct);
+                } else if local == b"meta" {
+                    inspect_cover_meta(&e, &mut cover_id);
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if in_title && title.is_none() {
+                    let s = t.unescape().unwrap_or_default().trim().to_string();
+                    if !s.is_empty() {
+                        title = Some(s);
+                    }
+                } else if in_creator && author.is_none() {
+                    let s = t.unescape().unwrap_or_default().trim().to_string();
+                    if !s.is_empty() {
+                        author = Some(s);
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = e.name();
+                let local = local_name(name.as_ref());
+                if local == b"title" {
+                    in_title = false;
+                } else if local == b"creator" {
+                    in_creator = false;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let cover_href = cover_href_direct
+        .or_else(|| cover_id.and_then(|id| manifest.get(&id).cloned()));
+    (title, author, cover_href)
+}
+
+fn local_name(full: &[u8]) -> &[u8] {
+    match full.iter().rposition(|&b| b == b':') {
+        Some(pos) => &full[pos + 1..],
+        None => full,
+    }
+}
+
+fn inspect_cover_meta(e: &quick_xml::events::BytesStart<'_>, cover_id: &mut Option<String>) {
+    let mut name_val = None;
+    let mut content_val = None;
+    for attr in e.attributes().flatten() {
+        match attr.key.as_ref() {
+            b"name" => name_val = Some(String::from_utf8_lossy(&attr.value).into_owned()),
+            b"content" => content_val = Some(String::from_utf8_lossy(&attr.value).into_owned()),
+            _ => {}
+        }
+    }
+    if name_val.as_deref() == Some("cover") {
+        *cover_id = content_val;
+    }
+}
+
+fn inspect_manifest_item(
+    e: &quick_xml::events::BytesStart<'_>,
+    manifest: &mut HashMap<String, String>,
+    cover_href_direct: &mut Option<String>,
+) {
+    let mut id = None;
+    let mut href = None;
+    let mut is_cover = false;
+    for attr in e.attributes().flatten() {
+        match attr.key.as_ref() {
+            b"id" => id = Some(String::from_utf8_lossy(&attr.value).into_owned()),
+            b"href" => href = Some(String::from_utf8_lossy(&attr.value).into_owned()),
+            b"properties" => {
+                let p = String::from_utf8_lossy(&attr.value);
+                if p.split_whitespace().any(|tok| tok == "cover-image") {
+                    is_cover = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let (Some(i), Some(h)) = (id, href) {
+        if is_cover {
+            *cover_href_direct = Some(h.clone());
+        }
+        manifest.insert(i, h);
+    }
+}
+
+fn extract_cbz_cover(path: &Path) -> Result<Option<Vec<u8>>> {
+    let file = File::open(path)?;
+    let mut zip = ZipArchive::new(file)?;
+    let mut image_names: Vec<String> = Vec::new();
+    for i in 0..zip.len() {
+        if let Ok(entry) = zip.by_index(i) {
+            let name = entry.name().to_string();
+            if name.starts_with("__MACOSX") || entry.is_dir() {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".png")
+                || lower.ends_with(".webp")
+            {
+                image_names.push(name);
+            }
+        }
+    }
+    image_names.sort();
+    let Some(first) = image_names.first() else {
+        return Ok(None);
+    };
+    Ok(Some(read_zip_bytes(&mut zip, first)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_epub_opf_title_author_and_cover() {
+        let opf = r#"<?xml version="1.0" encoding="utf-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>Hyperion</dc:title>
+            <dc:creator>Dan Simmons</dc:creator>
+            <meta name="cover" content="cover-img"/>
+          </metadata>
+          <manifest>
+            <item id="cover-img" href="images/cover.jpg" media-type="image/jpeg"/>
+          </manifest>
+        </package>"#;
+        let (title, author, cover) = parse_opf(opf);
+        assert_eq!(title.as_deref(), Some("Hyperion"));
+        assert_eq!(author.as_deref(), Some("Dan Simmons"));
+        assert_eq!(cover.as_deref(), Some("images/cover.jpg"));
+    }
+
+    #[test]
+    fn scans_real_epub_and_cbz_and_caches_dithered_thumbnails() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "eidolon_scan_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Build a minimal valid PNG cover using `image`
+        let img = image::GrayImage::from_fn(64, 96, |x, y| image::Luma([((x + y) * 2) as u8]));
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_bytes, image::ImageFormat::Png).unwrap();
+        let png_data = png_bytes.into_inner();
+
+        // 1. Create a real EPUB
+        let epub_path = tmp.join("test_novel.epub");
+        {
+            let f = File::create(&epub_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("META-INF/container.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            )
+            .unwrap();
+            zw.start_file("OEBPS/content.opf", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Neuromancer</dc:title><dc:creator>William Gibson</dc:creator></metadata><manifest><item id="c1" href="cover.png" properties="cover-image" media-type="image/png"/></manifest></package>"#,
+            )
+            .unwrap();
+            zw.start_file("OEBPS/cover.png", opts).unwrap();
+            zw.write_all(&png_data).unwrap();
+            zw.finish().unwrap();
+        }
+
+        // 2. Create a real CBZ manga volume
+        let cbz_path = tmp.join("akira_vol01.cbz");
+        {
+            let f = File::create(&cbz_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("001.png", opts).unwrap();
+            zw.write_all(&png_data).unwrap();
+            zw.finish().unwrap();
+        }
+
+        // 3. Drop an AppleDouble junk file that must be ignored
+        fs::write(tmp.join("._akira_vol01.cbz"), b"junk").unwrap();
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        let cache = tmp.join("thumbs");
+        let stats1 = scan_directory(&tmp, &cache, &db).unwrap();
+        assert_eq!(stats1.indexed, 2);
+        assert_eq!(stats1.failed, 0);
+
+        // Rescan must skip unchanged files cleanly
+        let stats2 = scan_directory(&tmp, &cache, &db).unwrap();
+        assert_eq!(stats2.indexed, 0);
+        assert_eq!(stats2.skipped_unchanged, 2);
+
+        let all = db.list(&crate::db::LibraryFilter::default()).unwrap();
+        assert_eq!(all.len(), 2);
+        let novel = all.iter().find(|b| b.title == "Neuromancer").unwrap();
+        assert_eq!(novel.author, "William Gibson");
+        assert_eq!(novel.shelf, "books");
+        let thumb_path = novel.thumb_path.as_ref().unwrap();
+        let raw = crate::thumb::load_thumbnail(thumb_path).unwrap();
+        assert_eq!(raw.width, crate::thumb::THUMB_WIDTH);
+        assert_eq!(raw.height, crate::thumb::THUMB_HEIGHT);
+        assert_eq!(raw.pixels.len(), (raw.width * raw.height) as usize);
+
+        let manga = all.iter().find(|b| b.format == BookFormat::Cbz).unwrap();
+        assert_eq!(manga.shelf, "manga");
+        assert!(manga.thumb_path.is_some());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

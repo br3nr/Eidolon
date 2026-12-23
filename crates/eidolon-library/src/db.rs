@@ -1,0 +1,388 @@
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BookFormat {
+    Epub,
+    Cbz,
+    Pdf,
+    Txt,
+}
+
+impl BookFormat {
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        match ext.to_ascii_lowercase().as_str() {
+            "epub" => Some(Self::Epub),
+            "cbz" => Some(Self::Cbz),
+            "pdf" => Some(Self::Pdf),
+            "txt" | "md" => Some(Self::Txt),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Epub => "EPUB",
+            Self::Cbz => "CBZ",
+            Self::Pdf => "PDF",
+            Self::Txt => "TXT",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "CBZ" => Self::Cbz,
+            "PDF" => Self::Pdf,
+            "TXT" => Self::Txt,
+            _ => Self::Epub,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShelfKind {
+    All,
+    Reading,
+    Books,
+    Manga,
+}
+
+impl ShelfKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Reading => "Reading",
+            Self::Books => "Books",
+            Self::Manga => "Manga",
+        }
+    }
+
+    pub const fn db_tag(self) -> &'static str {
+        match self {
+            Self::Manga => "manga",
+            _ => "books",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortOrder {
+    #[default]
+    Recent,
+    Title,
+    Author,
+}
+
+impl SortOrder {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "Recent",
+            Self::Title => "Title",
+            Self::Author => "Author",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Recent => Self::Title,
+            Self::Title => Self::Author,
+            Self::Author => Self::Recent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LibraryFilter {
+    pub shelf: Option<ShelfKind>,
+    pub query: String,
+    pub sort: SortOrder,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BookRecord {
+    pub id: i64,
+    pub path: PathBuf,
+    pub title: String,
+    pub author: String,
+    pub format: BookFormat,
+    pub shelf: String,
+    pub file_size: u64,
+    pub mtime: i64,
+    pub progress: f32,
+    pub current_page: u32,
+    pub total_pages: u32,
+    pub last_opened: i64,
+    pub thumb_path: Option<PathBuf>,
+}
+
+pub struct LibraryDb {
+    conn: Connection,
+}
+
+impl LibraryDb {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed to open library db at {}", path.display()))?;
+        let db = Self { conn };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self { conn };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS books (
+                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 path         TEXT NOT NULL UNIQUE,
+                 title        TEXT NOT NULL,
+                 author       TEXT NOT NULL,
+                 format       TEXT NOT NULL,
+                 shelf        TEXT NOT NULL DEFAULT 'books',
+                 file_size    INTEGER NOT NULL DEFAULT 0,
+                 mtime        INTEGER NOT NULL DEFAULT 0,
+                 progress     REAL NOT NULL DEFAULT 0.0,
+                 current_page INTEGER NOT NULL DEFAULT 0,
+                 total_pages  INTEGER NOT NULL DEFAULT 0,
+                 last_opened  INTEGER NOT NULL DEFAULT 0,
+                 thumb_path   TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_books_last_opened ON books(last_opened DESC);
+             CREATE INDEX IF NOT EXISTS idx_books_shelf ON books(shelf);
+             CREATE INDEX IF NOT EXISTS idx_books_title ON books(title COLLATE NOCASE);",
+        )?;
+        Ok(())
+    }
+
+    /// Look up `(mtime, file_size)` for an existing book path to skip unchanged files.
+    pub fn file_fingerprint(&self, path: &Path) -> Result<Option<(i64, u64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT mtime, file_size FROM books WHERE path = ?1")?;
+        let path_str = path.to_string_lossy();
+        let mut rows = stmt.query(params![path_str.as_ref()])?;
+        if let Some(row) = rows.next()? {
+            let mtime: i64 = row.get(0)?;
+            let size: i64 = row.get(1)?;
+            Ok(Some((mtime, size.max(0) as u64)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn upsert_book(&self, book: &BookRecord) -> Result<i64> {
+        let path_str = book.path.to_string_lossy();
+        let thumb_str = book
+            .thumb_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        self.conn.execute(
+            "INSERT INTO books (path, title, author, format, shelf, file_size, mtime, progress, current_page, total_pages, last_opened, thumb_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(path) DO UPDATE SET
+                 title = excluded.title,
+                 author = excluded.author,
+                 format = excluded.format,
+                 shelf = excluded.shelf,
+                 file_size = excluded.file_size,
+                 mtime = excluded.mtime,
+                 thumb_path = COALESCE(excluded.thumb_path, books.thumb_path)",
+            params![
+                path_str.as_ref(),
+                book.title,
+                book.author,
+                book.format.as_str(),
+                book.shelf,
+                book.file_size as i64,
+                book.mtime,
+                f64::from(book.progress),
+                book.current_page,
+                book.total_pages,
+                book.last_opened,
+                thumb_str,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn touch_opened(&self, book_id: i64, current_page: u32, total_pages: u32) -> Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let progress = if total_pages > 0 {
+            (current_page as f64 / total_pages as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.conn.execute(
+            "UPDATE books SET last_opened = ?1, current_page = ?2, total_pages = ?3, progress = ?4 WHERE id = ?5",
+            params![now, current_page, total_pages, progress, book_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn count(&self) -> Result<usize> {
+        let c: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM books", [], |row| row.get(0))?;
+        Ok(c.max(0) as usize)
+    }
+
+    pub fn list(&self, filter: &LibraryFilter) -> Result<Vec<BookRecord>> {
+        let mut sql = String::from(
+            "SELECT id, path, title, author, format, shelf, file_size, mtime, progress, current_page, total_pages, last_opened, thumb_path
+             FROM books WHERE 1=1",
+        );
+        let mut owned_params: Vec<String> = Vec::new();
+
+        match filter.shelf.unwrap_or(ShelfKind::All) {
+            ShelfKind::All => {}
+            ShelfKind::Reading => {
+                sql.push_str(" AND progress > 0.0 AND progress < 0.99");
+            }
+            ShelfKind::Books => {
+                sql.push_str(" AND shelf = 'books'");
+            }
+            ShelfKind::Manga => {
+                sql.push_str(" AND shelf = 'manga'");
+            }
+        }
+
+        let trimmed = filter.query.trim();
+        if !trimmed.is_empty() {
+            sql.push_str(" AND (title LIKE ?1 COLLATE NOCASE OR author LIKE ?1 COLLATE NOCASE)");
+            owned_params.push(format!("%{trimmed}%"));
+        }
+
+        match filter.sort {
+            SortOrder::Recent => {
+                sql.push_str(" ORDER BY last_opened DESC, mtime DESC, title COLLATE NOCASE ASC");
+            }
+            SortOrder::Title => {
+                sql.push_str(" ORDER BY title COLLATE NOCASE ASC");
+            }
+            SortOrder::Author => {
+                sql.push_str(" ORDER BY author COLLATE NOCASE ASC, title COLLATE NOCASE ASC");
+            }
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<BookRecord> {
+            let path_s: String = row.get(1)?;
+            let fmt_s: String = row.get(4)?;
+            let thumb_s: Option<String> = row.get(12)?;
+            Ok(BookRecord {
+                id: row.get(0)?,
+                path: PathBuf::from(path_s),
+                title: row.get(2)?,
+                author: row.get(3)?,
+                format: BookFormat::from_db(&fmt_s),
+                shelf: row.get(5)?,
+                file_size: row.get::<_, i64>(6)?.max(0) as u64,
+                mtime: row.get(7)?,
+                progress: row.get::<_, f64>(8)? as f32,
+                current_page: row.get(9)?,
+                total_pages: row.get(10)?,
+                last_opened: row.get(11)?,
+                thumb_path: thumb_s.map(PathBuf::from),
+            })
+        };
+
+        let mut books = Vec::new();
+        if let Some(q) = owned_params.first() {
+            let rows = stmt.query_map(params![q], map_row)?;
+            for row in rows {
+                books.push(row?);
+            }
+        } else {
+            let rows = stmt.query_map([], map_row)?;
+            for row in rows {
+                books.push(row?);
+            }
+        }
+        Ok(books)
+    }
+
+    /// Seed realistic sample books and manga for the macOS simulator & empty-device demos.
+    pub fn seed_demo_books(&self) -> Result<()> {
+        if self.count()? > 0 {
+            return Ok(());
+        }
+        let samples = [
+            ("The Way of Kings", "Brandon Sanderson", BookFormat::Epub, "books", 0.64, 642, 1007, 1734900000),
+            ("Vagabond Vol. 01", "Takehiko Inoue", BookFormat::Cbz, "manga", 0.38, 84, 220, 1734890000),
+            ("Dune", "Frank Herbert", BookFormat::Epub, "books", 0.21, 128, 612, 1734880000),
+            ("Berserk Vol. 01", "Kentaro Miura", BookFormat::Cbz, "manga", 0.85, 190, 224, 1734870000),
+            ("Designing Data-Intensive Applications", "Martin Kleppmann", BookFormat::Pdf, "books", 0.47, 260, 550, 1734860000),
+            ("Vinland Saga Vol. 01", "Makoto Yukimura", BookFormat::Cbz, "manga", 0.0, 0, 214, 1734850000),
+            ("Mistborn: The Final Empire", "Brandon Sanderson", BookFormat::Epub, "books", 1.0, 541, 541, 1734840000),
+            ("Blame! Vol. 01", "Tsutomu Nihei", BookFormat::Cbz, "manga", 0.12, 26, 218, 1734830000),
+            ("Crafting Interpreters", "Robert Nystrom", BookFormat::Epub, "books", 0.55, 340, 620, 1734820000),
+            ("Dorohedoro Vol. 01", "Q Hayashida", BookFormat::Cbz, "manga", 0.0, 0, 180, 1734810000),
+            ("Project Hail Mary", "Andy Weir", BookFormat::Epub, "books", 0.08, 38, 476, 1734800000),
+            ("Monster Vol. 01", "Naoki Urasawa", BookFormat::Cbz, "manga", 0.72, 152, 210, 1734790000),
+        ];
+
+        for (idx, (title, author, fmt, shelf, prog, cur, total, opened)) in samples.iter().enumerate() {
+            self.upsert_book(&BookRecord {
+                id: 0,
+                path: PathBuf::from(format!("/mnt/onboard/demo_{idx:02}.{}", fmt.as_str().to_ascii_lowercase())),
+                title: (*title).to_string(),
+                author: (*author).to_string(),
+                format: *fmt,
+                shelf: (*shelf).to_string(),
+                file_size: 4_200_000,
+                mtime: *opened,
+                progress: *prog,
+                current_page: *cur,
+                total_pages: *total,
+                last_opened: *opened,
+                thumb_path: None,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_db_filters_and_sorts() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.seed_demo_books().unwrap();
+        assert_eq!(db.count().unwrap(), 12);
+
+        let manga = db
+            .list(&LibraryFilter {
+                shelf: Some(ShelfKind::Manga),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(manga.len(), 6);
+
+        let search = db
+            .list(&LibraryFilter {
+                query: "sanderson".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(search.len(), 2);
+    }
+}
