@@ -164,9 +164,9 @@ pub fn build_demo_text_book(title: &str, author: &str) -> ParsedTextBook {
          > Speed on e-ink is never an accident — it is the discipline of updating only what changed with the fastest waveform the eye will accept.\n\n\
          When you press the Kobo Sage's physical page-turn button, page N+1 is already rasterized in RAM on a background thread. Turning a page becomes a direct memory copy and a single Allwinner Sunxi EPDC partial update.\n\n\
          ---\n\n\
-         ## The Geometry of Lyra\n\n\
-         Inspired by shadcn's Lyra style preset, every control in Eidolon uses sharp zero-radius geometry, deliberate architectural borders, and JetBrains Mono chrome paired with Atkinson Hyperlegible reading copy.\n\n\
-         Zero rounded-corner anti-aliasing artifacts. Zero murky mid-gray gradients in navigation bars. Just crisp ink on paper, ready to respond the instant your thumb clicks.\n\n\
+         ## The Calm of Paper & Ink\n\n\
+         Every surface in Eidolon is designed like a fine printed notebook: generous white paper margins, 1px graphite hairlines, quiet Newsreader serif prose, and zero heavy dashboard chrome competing with the page.\n\n\
+         No rounded-corner anti-aliasing haze. No murky gray gradients in toolbars. Just crisp ink on paper, ready to respond the instant your thumb clicks.\n\n\
          # Chapter II: Lookahead Architecture\n\n\
          Stock e-reader frameworks re-layout CSS, garbage-collect scripting runtimes, and redraw entire full-screen layers on every tap. By contrast, Eidolon tracks exact dirty rectangles and routes each interaction to its ideal waveform: A2 for live stylus ink and keyboard presses, DU for menu taps, GL16 for crisp text turns, and GC16 only when clearing accumulated ghosting.\n\n\
          For manga volumes in CBZ archives, the embedded KCC-style pipeline automatically crops white scanner margins, detects landscape double-page spreads, splits them in right-to-left reading order, applies a fast lookup-table gamma curve for deep black linework, scales cleanly to 1440x1920, and dithers down to the exact 16-level e-ink palette.\n\n\

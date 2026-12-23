@@ -30,10 +30,10 @@ impl PenTool {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::FinePen => "FINE",
-            Self::MediumPen => "PEN",
-            Self::Marker => "MARKER",
-            Self::Eraser => "ERASER",
+            Self::FinePen => "Fine",
+            Self::MediumPen => "Pen",
+            Self::Marker => "Brush",
+            Self::Eraser => "Eraser",
         }
     }
 
@@ -85,31 +85,32 @@ pub enum PageTemplate {
 impl PageTemplate {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::DotGrid => "DOTS",
-            Self::Ruled => "RULED",
-            Self::Grid => "GRID",
-            Self::Cornell => "CORNELL",
-            Self::Blank => "BLANK",
+            Self::Grid => "Grid",
+            Self::DotGrid => "Dots",
+            Self::Ruled => "Ruled",
+            Self::Cornell => "Margin",
+            Self::Blank => "Blank",
         }
     }
 
     pub const fn next(self) -> Self {
         match self {
-            Self::DotGrid => Self::Ruled,
-            Self::Ruled => Self::Grid,
-            Self::Grid => Self::Cornell,
-            Self::Cornell => Self::Blank,
-            Self::Blank => Self::DotGrid,
+            Self::Grid => Self::Ruled,
+            Self::Ruled => Self::Cornell,
+            Self::Cornell => Self::DotGrid,
+            Self::DotGrid => Self::Blank,
+            Self::Blank => Self::Grid,
         }
     }
 
     pub fn from_str(s: &str) -> Self {
-        match s {
+        match s.to_ascii_uppercase().as_str() {
             "RULED" => Self::Ruled,
             "GRID" => Self::Grid,
-            "CORNELL" => Self::Cornell,
+            "CORNELL" | "MARGIN" => Self::Cornell,
             "BLANK" => Self::Blank,
-            _ => Self::DotGrid,
+            "DOTS" | "DOTGRID" => Self::DotGrid,
+            _ => Self::Grid,
         }
     }
 }
@@ -190,8 +191,8 @@ impl NotesDb {
             .conn
             .query_row("SELECT COUNT(*) FROM notebooks", [], |r| r.get(0))?;
         if count == 0 {
-            self.create_notebook("Quick Notes", PageTemplate::Cornell)?;
-            self.create_notebook("Reading Marginals", PageTemplate::DotGrid)?;
+            self.create_notebook("Daily Notes", PageTemplate::Grid)?;
+            self.create_notebook("Reading Log", PageTemplate::Cornell)?;
         }
         Ok(())
     }
@@ -309,57 +310,84 @@ impl NotesDb {
     }
 }
 
-/// Draw a notebook page template onto `canvas` inside `rect`.
+/// Draw a fine-stationery page template onto `canvas` inside `rect`.
 pub fn draw_template(canvas: &mut Canvas, rect: Rect, template: PageTemplate) {
     canvas.fill_rect(rect, color::WHITE);
     match template {
         PageTemplate::Blank => {}
         PageTemplate::DotGrid => {
-            let mut y = rect.y + 44;
-            while y < rect.bottom() - 20 {
-                let mut x = rect.x + 44;
-                while x < rect.right() - 20 {
-                    canvas.fill_rect(Rect::new(x, y, 3, 3), color::BORDER_GRAY);
-                    x += 48;
+            let step = 44;
+            let mut y = rect.y + step;
+            while y < rect.bottom() - 12 {
+                let mut x = rect.x + step;
+                while x < rect.right() - 12 {
+                    canvas.fill_rect(Rect::new(x, y, 2, 2), color::BORDER_GRAY);
+                    x += step;
                 }
-                y += 48;
+                y += step;
             }
         }
         PageTemplate::Ruled => {
-            canvas.draw_vline(rect.x + 120, rect.y, rect.h, 2, color::BORDER_GRAY);
-            let mut y = rect.y + 84;
-            while y < rect.bottom() - 24 {
-                canvas.draw_hline(rect.x + 16, y, rect.w - 32, 1, color::BORDER_GRAY);
-                y += 58;
+            canvas.draw_vline(rect.x + 112, rect.y + 16, rect.h - 32, 1, color::LIGHT_GRAY);
+            let mut y = rect.y + 64;
+            while y < rect.bottom() - 20 {
+                canvas.draw_hline(rect.x + 12, y, rect.w - 24, 1, color::LIGHT_GRAY);
+                y += 54;
             }
         }
         PageTemplate::Grid => {
-            let mut x = rect.x + 48;
-            while x < rect.right() - 12 {
-                canvas.draw_vline(x, rect.y, rect.h, 1, color::LIGHT_GRAY);
-                x += 48;
+            // Fine 3.7mm-proportion stationery graph grid (44px cells, subtle 5-cell accents)
+            let step = 44;
+            let mut col = 1;
+            let mut x = rect.x + step;
+            while x < rect.right() - 4 {
+                let shade = if col % 5 == 0 {
+                    color::LIGHT_GRAY
+                } else {
+                    color::SOFT_WHITE
+                };
+                canvas.draw_vline(x, rect.y + 1, rect.h - 2, 1, shade);
+                x += step;
+                col += 1;
             }
-            let mut y = rect.y + 48;
-            while y < rect.bottom() - 12 {
-                canvas.draw_hline(rect.x, y, rect.w, 1, color::LIGHT_GRAY);
-                y += 48;
+            let mut row = 1;
+            let mut y = rect.y + step;
+            while y < rect.bottom() - 4 {
+                let shade = if row % 5 == 0 {
+                    color::LIGHT_GRAY
+                } else {
+                    color::SOFT_WHITE
+                };
+                canvas.draw_hline(rect.x + 1, y, rect.w - 2, 1, shade);
+                y += step;
+                row += 1;
             }
         }
         PageTemplate::Cornell => {
-            let header_y = rect.y + 132;
-            let footer_y = rect.bottom() - 240;
-            let cue_x = rect.x + 340;
-            canvas.draw_hline(rect.x, header_y, rect.w, 2, color::DARK_GRAY);
-            canvas.draw_hline(rect.x, footer_y, rect.w, 2, color::DARK_GRAY);
-            canvas.draw_vline(cue_x, header_y, (footer_y - header_y) as u32, 2, color::DARK_GRAY);
-            let mut y = header_y + 58;
-            while y < footer_y - 16 {
-                canvas.draw_hline(cue_x + 16, y, (rect.right() - cue_x - 32) as u32, 1, color::LIGHT_GRAY);
-                y += 58;
+            // Subtle stationery margin & summary split over fine grid
+            let step = 44;
+            let header_y = rect.y + step * 3;
+            let footer_y = rect.bottom() - step * 5;
+            let cue_x = rect.x + step * 7;
+
+            // Fine grid across the notes region
+            let mut x = rect.x + step;
+            while x < rect.right() - 4 {
+                canvas.draw_vline(x, rect.y + 1, rect.h - 2, 1, color::SOFT_WHITE);
+                x += step;
             }
+            let mut y = rect.y + step;
+            while y < rect.bottom() - 4 {
+                canvas.draw_hline(rect.x + 1, y, rect.w - 2, 1, color::SOFT_WHITE);
+                y += step;
+            }
+            // Quiet graphite structural divisions
+            canvas.draw_hline(rect.x + 1, header_y, rect.w - 2, 1, color::MUTED_GRAY);
+            canvas.draw_hline(rect.x + 1, footer_y, rect.w - 2, 1, color::MUTED_GRAY);
+            canvas.draw_vline(cue_x, header_y, (footer_y - header_y) as u32, 1, color::MUTED_GRAY);
         }
     }
-    canvas.stroke_rect(rect, 3, color::BLACK);
+    canvas.stroke_rect(rect, 1, color::BORDER_GRAY);
 }
 
 /// Replay a vector stroke onto `canvas` offset by `(rect.x, rect.y)`.

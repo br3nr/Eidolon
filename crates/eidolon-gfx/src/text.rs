@@ -1,5 +1,8 @@
-//! Cached `fontdue` text rasterizer with embedded Atkinson Hyperlegible (Sans)
-//! for reading copy and JetBrains Mono (Mono) for shadcn Lyra technical UI.
+//! Cached `fontdue` text rasterizer bundling:
+//! - **Newsreader** (`FontFamily::Serif` — Regular, SemiBold, Italic) for fine
+//!   editorial typography, book titles, journal headers, and EPUB body prose
+//! - **Atkinson Hyperlegible** (`FontFamily::Sans` — Regular, Bold) for calm UI labels
+//! - **JetBrains Mono** (`FontFamily::Mono` — Regular, Bold) for quiet tabular numerals
 
 use std::collections::HashMap;
 
@@ -7,6 +10,9 @@ use fontdue::{Font, FontSettings, Metrics};
 
 use crate::canvas::Canvas;
 
+const SERIF_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Newsreader-Regular.ttf");
+const SERIF_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Newsreader-SemiBold.ttf");
+const SERIF_ITALIC: &[u8] = include_bytes!("../../../assets/fonts/Newsreader-Italic.ttf");
 const SANS_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/AtkinsonHyperlegible-Regular.ttf");
 const SANS_BOLD: &[u8] = include_bytes!("../../../assets/fonts/AtkinsonHyperlegible-Bold.ttf");
 const MONO_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
@@ -14,6 +20,7 @@ const MONO_BOLD: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Bol
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontFamily {
+    Serif,
     Sans,
     Mono,
 }
@@ -22,6 +29,7 @@ pub enum FontFamily {
 pub enum FontWeight {
     Regular,
     Bold,
+    Italic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +47,9 @@ struct CachedGlyph {
 
 /// Fast glyph-cached font renderer with zero runtime filesystem dependencies.
 pub struct FontAtlas {
+    serif_regular: Font,
+    serif_bold: Font,
+    serif_italic: Font,
     sans_regular: Font,
     sans_bold: Font,
     mono_regular: Font,
@@ -54,6 +65,12 @@ impl Default for FontAtlas {
 
 impl FontAtlas {
     pub fn new() -> Self {
+        let serif_regular = Font::from_bytes(SERIF_REGULAR, FontSettings::default())
+            .expect("embedded Newsreader-Regular.ttf is valid");
+        let serif_bold = Font::from_bytes(SERIF_BOLD, FontSettings::default())
+            .expect("embedded Newsreader-SemiBold.ttf is valid");
+        let serif_italic = Font::from_bytes(SERIF_ITALIC, FontSettings::default())
+            .expect("embedded Newsreader-Italic.ttf is valid");
         let sans_regular = Font::from_bytes(SANS_REGULAR, FontSettings::default())
             .expect("embedded AtkinsonHyperlegible-Regular.ttf is valid");
         let sans_bold = Font::from_bytes(SANS_BOLD, FontSettings::default())
@@ -63,20 +80,26 @@ impl FontAtlas {
         let mono_bold = Font::from_bytes(MONO_BOLD, FontSettings::default())
             .expect("embedded JetBrainsMono-Bold.ttf is valid");
         Self {
+            serif_regular,
+            serif_bold,
+            serif_italic,
             sans_regular,
             sans_bold,
             mono_regular,
             mono_bold,
-            cache: HashMap::with_capacity(1024),
+            cache: HashMap::with_capacity(1536),
         }
     }
 
     fn font(&self, family: FontFamily, weight: FontWeight) -> &Font {
         match (family, weight) {
-            (FontFamily::Sans, FontWeight::Regular) => &self.sans_regular,
+            (FontFamily::Serif, FontWeight::Regular) => &self.serif_regular,
+            (FontFamily::Serif, FontWeight::Bold) => &self.serif_bold,
+            (FontFamily::Serif, FontWeight::Italic) => &self.serif_italic,
             (FontFamily::Sans, FontWeight::Bold) => &self.sans_bold,
-            (FontFamily::Mono, FontWeight::Regular) => &self.mono_regular,
+            (FontFamily::Sans, _) => &self.sans_regular,
             (FontFamily::Mono, FontWeight::Bold) => &self.mono_bold,
+            (FontFamily::Mono, _) => &self.mono_regular,
         }
     }
 
@@ -206,7 +229,7 @@ impl FontAtlas {
             self.draw_text_ex(canvas, text, x, top_y, family, weight, size_px, gray, TextAlign::Left);
             return;
         }
-        let ell = "...";
+        let ell = "…";
         let ell_w = self.measure_width_ex(ell, family, weight, size_px);
         let budget = (max_width - ell_w).max(0);
         let mut out = String::new();
@@ -311,7 +334,7 @@ impl FontAtlas {
         for (i, line) in lines.into_iter().enumerate() {
             let y = top_y + (i as i32) * line_height;
             if truncated && i + 1 == max_lines {
-                let with_ell = format!("{line}...");
+                let with_ell = format!("{line}…");
                 self.draw_text_ellipsis_ex(
                     canvas,
                     &with_ell,
@@ -365,14 +388,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn font_atlas_renders_sans_and_mono() {
+    fn font_atlas_renders_serif_sans_and_mono() {
         let mut atlas = FontAtlas::new();
-        let mut canvas = Canvas::new(400, 140);
-        let w1 = atlas.draw_text(
+        let mut canvas = Canvas::new(400, 200);
+        let w1 = atlas.draw_text_ex(
             &mut canvas,
             "Eidolon",
             16,
             16,
+            FontFamily::Serif,
             FontWeight::Bold,
             40.0,
             0x00,
@@ -380,16 +404,27 @@ mod tests {
         );
         let w2 = atlas.draw_text_ex(
             &mut canvas,
-            "LYRA_MONO",
+            "Quiet Italic",
             16,
             72,
-            FontFamily::Mono,
-            FontWeight::Bold,
-            28.0,
+            FontFamily::Serif,
+            FontWeight::Italic,
+            30.0,
             0x00,
             TextAlign::Left,
         );
-        assert!(w1 > 80 && w2 > 80);
+        let w3 = atlas.draw_text_ex(
+            &mut canvas,
+            "01 / 12",
+            16,
+            124,
+            FontFamily::Mono,
+            FontWeight::Regular,
+            24.0,
+            0x00,
+            TextAlign::Left,
+        );
+        assert!(w1 > 80 && w2 > 80 && w3 > 40);
         assert!(canvas.pixels().iter().any(|&p| p < 0x80));
     }
 
@@ -399,7 +434,7 @@ mod tests {
         let lines = atlas.wrap_lines(
             "The quick brown fox jumps over the lazy dog on an ultra fast e-ink display.",
             320,
-            FontFamily::Sans,
+            FontFamily::Serif,
             FontWeight::Regular,
             28.0,
         );
