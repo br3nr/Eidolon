@@ -9,7 +9,9 @@ use anyhow::Result;
 use eidolon_gfx::FontAtlas;
 use eidolon_library::{BookFormat, BookRecord};
 
-use crate::epub::{build_demo_text_book, load_epub, load_plain_text, ParsedTextBook};
+use crate::epub::{
+    build_demo_text_book, extract_epub_image_spine, load_epub, load_plain_text, ParsedTextBook,
+};
 use crate::manga::{MangaOptions, MangaVolume};
 use crate::paginator::{paginate_book, rasterize_text_page, PaginatedBook, ReaderPrefs, TocEntry};
 
@@ -76,20 +78,46 @@ impl BookSession {
                 )
             }
             BookFormat::Epub => {
-                let raw = if book.path.exists() {
-                    load_epub(&book.path)?
+                if book.path.exists() {
+                    if let Some(img_vol) = extract_epub_image_spine(&book.path)? {
+                        let mut opts = manga_opts;
+                        opts.rtl = img_vol.rtl;
+                        let vol = MangaVolume::open_epub_images(
+                            &book.path,
+                            img_vol.title,
+                            img_vol.entries,
+                            opts,
+                        )?;
+                        (
+                            ReaderKind::Manga,
+                            SessionBackend::Manga {
+                                volume: Arc::new(vol),
+                            },
+                        )
+                    } else {
+                        let raw = load_epub(&book.path)?;
+                        let paginated = paginate_book(&raw, width, height, prefs, atlas);
+                        (
+                            ReaderKind::Text,
+                            SessionBackend::Text {
+                                raw,
+                                paginated,
+                                prefs,
+                            },
+                        )
+                    }
                 } else {
-                    build_demo_text_book(&book.title, &book.author)
-                };
-                let paginated = paginate_book(&raw, width, height, prefs, atlas);
-                (
-                    ReaderKind::Text,
-                    SessionBackend::Text {
-                        raw,
-                        paginated,
-                        prefs,
-                    },
-                )
+                    let raw = build_demo_text_book(&book.title, &book.author);
+                    let paginated = paginate_book(&raw, width, height, prefs, atlas);
+                    (
+                        ReaderKind::Text,
+                        SessionBackend::Text {
+                            raw,
+                            paginated,
+                            prefs,
+                        },
+                    )
+                }
             }
             BookFormat::Txt | BookFormat::Pdf => {
                 let raw = if book.path.exists() && book.format == BookFormat::Txt {
@@ -194,6 +222,13 @@ impl BookSession {
         if let SessionBackend::Manga { volume } = &mut self.backend {
             let rebuilt = if volume.is_synthetic_demo {
                 MangaVolume::demo(&self.title, new_opts)
+            } else if let Some(ref entries) = volume.source_entries {
+                MangaVolume::open_epub_images(
+                    &self.path,
+                    volume.title.clone(),
+                    entries.clone(),
+                    new_opts,
+                )?
             } else {
                 MangaVolume::open_cbz(&self.path, new_opts)?
             };
@@ -387,5 +422,97 @@ mod tests {
         assert!(session.next_page());
         let r1 = session.render_current_page(&mut atlas).unwrap();
         assert!(r1.cache_hit, "page N+1 must be served directly from lookahead cache");
+    }
+
+    #[test]
+    fn fixed_layout_kcc_manga_epub_opens_in_manga_pipeline() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let tmp = std::env::temp_dir().join(format!("eidolon_kcc_test_{}.kepub.epub", std::process::id()));
+        {
+            let file = std::fs::File::create(&tmp).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><container version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/content.opf", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><package><metadata><dc:title>Test Manga Vol. 1</dc:title></metadata>
+                <manifest>
+                  <item id="p1" href="Text/page_001.xhtml" media-type="application/xhtml+xml"/>
+                  <item id="p2" href="Text/page_002.xhtml" media-type="application/xhtml+xml"/>
+                  <item id="i1" href="Images/kcc_001.png" media-type="image/png"/>
+                  <item id="i2" href="Images/kcc_002.png" media-type="image/png"/>
+                </manifest>
+                <spine page-progression-direction="rtl">
+                  <itemref idref="p1"/><itemref idref="p2"/>
+                </spine></package>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/Text/page_001.xhtml", opts).unwrap();
+            zip.write_all(
+                br#"<html><body><div><img src="../Images/kcc_001.png"/></div></body></html>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/Text/page_002.xhtml", opts).unwrap();
+            zip.write_all(
+                br#"<html><body><svg><image xlink:href="../Images/kcc_002.png"/></svg></body></html>"#,
+            )
+            .unwrap();
+
+            let mut png_bytes = Vec::new();
+            let img = image::GrayImage::from_pixel(120, 180, image::Luma([40]));
+            image::DynamicImage::ImageLuma8(img)
+                .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+                .unwrap();
+
+            zip.start_file("OEBPS/Images/kcc_001.png", opts).unwrap();
+            zip.write_all(&png_bytes).unwrap();
+            zip.start_file("OEBPS/Images/kcc_002.png", opts).unwrap();
+            zip.write_all(&png_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let book = BookRecord {
+            id: 2,
+            path: tmp.clone(),
+            title: "Test Manga Vol. 1".to_string(),
+            author: "Mangaka".to_string(),
+            format: BookFormat::Epub,
+            shelf: "books".to_string(),
+            file_size: 4096,
+            mtime: 0,
+            progress: 0.0,
+            current_page: 0,
+            total_pages: 0,
+            last_opened: 0,
+            thumb_path: None,
+        };
+
+        let mut atlas = FontAtlas::new();
+        let mut session = BookSession::open(
+            &book,
+            240,
+            320,
+            ReaderPrefs::default(),
+            MangaOptions::default(),
+            &mut atlas,
+        )
+        .unwrap();
+        assert_eq!(session.kind, ReaderKind::Manga);
+        assert_eq!(session.total_pages(), 2);
+        assert!(session.manga_options().rtl);
+        let page = session.render_current_page(&mut atlas).unwrap();
+        assert_eq!(page.pixels.len(), 240 * 320);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

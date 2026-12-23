@@ -85,6 +85,8 @@ pub struct MangaVolume {
     pub title: String,
     pub options: MangaOptions,
     pub pages: Vec<VirtualMangaPage>,
+    /// Preserves explicit spine image order for image-based `.epub` / `.kepub.epub` manga.
+    pub source_entries: Option<Vec<String>>,
     pub is_synthetic_demo: bool,
 }
 
@@ -115,15 +117,44 @@ impl MangaVolume {
         }
         names.sort_by(|a, b| natural_cmp(a, b));
 
+        let title = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().replace(['_', '.'], " "))
+            .unwrap_or_else(|| "Manga Volume".to_string());
+
+        Self::open_zip_entries_inner(path, title, names, None, options, &mut zip)
+    }
+
+    /// Open an image-based `.epub` / `.kepub.epub` manga archive using the exact
+    /// spine image order extracted by `extract_epub_image_spine`.
+    pub fn open_epub_images(
+        path: &Path,
+        title: String,
+        entries: Vec<String>,
+        options: MangaOptions,
+    ) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        let mut zip = ZipArchive::new(file)?;
+        Self::open_zip_entries_inner(path, title, entries.clone(), Some(entries), options, &mut zip)
+    }
+
+    fn open_zip_entries_inner(
+        path: &Path,
+        title: String,
+        names: Vec<String>,
+        source_entries: Option<Vec<String>>,
+        options: MangaOptions,
+        zip: &mut ZipArchive<File>,
+    ) -> Result<Self> {
         let mut pages = Vec::with_capacity(names.len());
         let mut raw_buf = Vec::new();
 
         for name in names {
             let is_spread = if options.split_spreads {
                 raw_buf.clear();
-                if let Ok(mut entry) = zip.by_name(&name) {
-                    // Read image bytes to probe dimensions (fast header decode only)
-                    let _ = entry.read_to_end(&mut raw_buf);
+                if let Ok(entry) = zip.by_name(&name) {
+                    // Header-only probe (first 64 KB) keeps opening 200+ page manga fast.
+                    let _ = entry.take(65_536).read_to_end(&mut raw_buf);
                     probe_is_spread(&raw_buf)
                 } else {
                     false
@@ -162,16 +193,12 @@ impl MangaVolume {
             }
         }
 
-        let title = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().replace(['_', '.'], " "))
-            .unwrap_or_else(|| "Manga Volume".to_string());
-
         Ok(Self {
             path: path.to_path_buf(),
             title,
             options,
             pages,
+            source_entries,
             is_synthetic_demo: false,
         })
     }
@@ -190,6 +217,7 @@ impl MangaVolume {
             title: title.to_string(),
             options,
             pages,
+            source_entries: None,
             is_synthetic_demo: true,
         }
     }

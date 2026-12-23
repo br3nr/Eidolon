@@ -34,6 +34,129 @@ pub struct ParsedTextBook {
     pub chapters: Vec<Chapter>,
 }
 
+/// Ordered image archive entries extracted from a fixed-layout / KCC manga EPUB or KEPUB.
+#[derive(Debug, Clone)]
+pub struct EpubImageVolume {
+    pub title: String,
+    pub entries: Vec<String>,
+    pub rtl: bool,
+}
+
+/// Inspect an `.epub` / `.kepub.epub` archive to determine whether it is an
+/// image-based manga/comic EPUB (e.g. KCC fixed-layout XHTML `<img/>` or `<svg><image/>`
+/// spine). Returns `Ok(Some(...))` if the book should open in the manga image pipeline.
+pub fn extract_epub_image_spine(path: &Path) -> Result<Option<EpubImageVolume>> {
+    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut zip = ZipArchive::new(file)?;
+
+    // Build a quick lookup set of all ZIP entry names for resolving relative image paths.
+    let mut zip_names = std::collections::HashSet::with_capacity(zip.len());
+    let mut all_images = Vec::new();
+    for i in 0..zip.len() {
+        if let Ok(entry) = zip.by_index(i) {
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().to_string();
+            if !name.starts_with("__MACOSX") && is_image_path(&name) {
+                all_images.push(name.clone());
+            }
+            zip_names.insert(name);
+        }
+    }
+
+    let container_xml = match read_zip_string(&mut zip, "META-INF/container.xml") {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let Some(opf_path) = parse_container_opf(&container_xml) else {
+        return Ok(None);
+    };
+    let opf_dir = Path::new(&opf_path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let opf_xml = match read_zip_string(&mut zip, &opf_path) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let opf = parse_opf_full(&opf_xml);
+
+    let mut spine_images = Vec::new();
+    let mut total_text_blocks = 0usize;
+    let mut image_only_pages = 0usize;
+    let mut visited_spine_pages = 0usize;
+
+    for idref in &opf.spine {
+        let Some(href) = opf.manifest.get(idref) else {
+            continue;
+        };
+        let entry_path = join_zip_path(&opf_dir, href);
+        if is_image_path(&entry_path) {
+            visited_spine_pages += 1;
+            image_only_pages += 1;
+            if zip_names.contains(&entry_path) {
+                spine_images.push(entry_path);
+            }
+            continue;
+        }
+        let Ok(xhtml) = read_zip_string(&mut zip, &entry_path) else {
+            continue;
+        };
+        visited_spine_pages += 1;
+        let (_title, blocks) = parse_xhtml_blocks(&xhtml);
+        let page_dir = Path::new(&entry_path)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let imgs = extract_xhtml_images(&xhtml);
+        let mut found_for_page = 0usize;
+        for rel in imgs {
+            let resolved = join_zip_path(&page_dir, &rel);
+            if zip_names.contains(&resolved) && is_image_path(&resolved) {
+                spine_images.push(resolved);
+                found_for_page += 1;
+            }
+        }
+        total_text_blocks += blocks.len();
+        if blocks.is_empty() && found_for_page > 0 {
+            image_only_pages += 1;
+        }
+    }
+
+    let title = opf.title.unwrap_or_else(|| {
+        path.file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Manga Volume".to_string())
+    });
+
+    // Fixed-layout manga EPUB: spine has images with essentially no body prose,
+    // or >= 80% of spine pages are image-only pages.
+    let mostly_images = visited_spine_pages >= 3
+        && !spine_images.is_empty()
+        && (total_text_blocks <= 3 || image_only_pages * 5 >= visited_spine_pages * 4);
+    if mostly_images || (total_text_blocks == 0 && !spine_images.is_empty()) {
+        return Ok(Some(EpubImageVolume {
+            title,
+            entries: spine_images,
+            rtl: opf.rtl.unwrap_or(true),
+        }));
+    }
+
+    // Fallback: if zero readable prose was found in the spine at all, yet the EPUB
+    // archive contains image pages, fall back to naturally sorted archive images.
+    if total_text_blocks == 0 && !all_images.is_empty() {
+        all_images.sort_by(|a, b| crate::manga::natural_cmp(a, b));
+        return Ok(Some(EpubImageVolume {
+            title,
+            entries: all_images,
+            rtl: opf.rtl.unwrap_or(true),
+        }));
+    }
+
+    Ok(None)
+}
+
 /// Load and parse an `.epub` file into ordered chapters and text blocks.
 pub fn load_epub(path: &Path) -> Result<ParsedTextBook> {
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
@@ -232,6 +355,7 @@ struct ParsedOpf {
     author: Option<String>,
     manifest: HashMap<String, String>,
     spine: Vec<String>,
+    rtl: Option<bool>,
 }
 
 fn parse_opf_full(xml: &str) -> ParsedOpf {
@@ -245,6 +369,7 @@ fn parse_opf_full(xml: &str) -> ParsedOpf {
         author: None,
         manifest: HashMap::new(),
         spine: Vec::new(),
+        rtl: None,
     };
 
     loop {
@@ -256,6 +381,17 @@ fn parse_opf_full(xml: &str) -> ParsedOpf {
                     in_title = true;
                 } else if local == b"creator" {
                     in_creator = true;
+                } else if local == b"spine" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"page-progression-direction" {
+                            let val = String::from_utf8_lossy(&attr.value).to_ascii_lowercase();
+                            if val == "rtl" {
+                                out.rtl = Some(true);
+                            } else if val == "ltr" {
+                                out.rtl = Some(false);
+                            }
+                        }
+                    }
                 } else if local == b"item" {
                     collect_manifest_item(&e, &mut out.manifest);
                 } else if local == b"itemref" {
@@ -448,4 +584,44 @@ fn parse_xhtml_blocks(xhtml: &str) -> (Option<String>, Vec<TextBlock>) {
     flush(&mut current, mode, &mut blocks, &mut doc_title);
 
     (doc_title, blocks)
+}
+
+fn is_image_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+}
+
+/// Extract ordered `src` / `href` / `xlink:href` image references from XHTML (`<img>` and `<svg><image>`).
+fn extract_xhtml_images(xhtml: &str) -> Vec<String> {
+    let mut reader = Reader::from_str(xhtml);
+    reader.config_mut().check_end_names = false;
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(local_name(e.name().as_ref())).to_ascii_lowercase();
+                if tag == "img" || tag == "image" {
+                    for attr in e.attributes().flatten() {
+                        let key = local_name(attr.key.as_ref());
+                        if key == b"src" || key == b"href" {
+                            let val = String::from_utf8_lossy(&attr.value).trim().to_string();
+                            if !val.is_empty() && !val.starts_with("data:") {
+                                out.push(val);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
 }
