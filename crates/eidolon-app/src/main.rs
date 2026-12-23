@@ -33,7 +33,11 @@ fn main() -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        return run_kobo(&args);
+        let exit_code = run_kobo(&args)?;
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return Ok(());
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -46,7 +50,7 @@ fn main() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_kobo(args: &[String]) -> Result<()> {
+fn run_kobo(args: &[String]) -> Result<i32> {
     use eidolon_kobo::{KoboDisplay, KoboInput, KoboSystem};
 
     let t_boot = Instant::now();
@@ -142,14 +146,24 @@ fn run_kobo(args: &[String]) -> Result<()> {
         };
         if let Some(ev) = input.poll_event(poll_wait)? {
             last_activity = Instant::now();
-            if app.handle_event(ev, &db, &mut display, &mut sys)? == AppSignal::ExitToNickel {
-                eprintln!("[eidolon] ExitToNickel requested, shutting down cleanly.");
-                break;
+            match app.handle_event(ev, &db, &mut display, &mut sys)? {
+                AppSignal::ExitToNickel => {
+                    eprintln!("[eidolon] ExitToNickel requested, shutting down cleanly.");
+                    return Ok(0);
+                }
+                AppSignal::EnterUsbMode => {
+                    eprintln!("[eidolon] USB Mass Storage requested, exiting with code 42.");
+                    return Ok(42);
+                }
+                AppSignal::Continue => {}
             }
             app.render_and_flush(&mut display)?;
         } else {
             // Flush any coalesced tail ink if finger/stylus paused mid-stroke.
             if app.is_drawing_active() {
+                app.render_and_flush(&mut display)?;
+            } else if app.poll_usb_change(&sys) {
+                last_activity = Instant::now();
                 app.render_and_flush(&mut display)?;
             }
             // Battery hygiene: auto-disable idle Wi-Fi after 5 minutes when not browsing Catalogs.
@@ -175,8 +189,6 @@ fn run_kobo(args: &[String]) -> Result<()> {
             }
         }
     }
-
-    Ok(())
 }
 
 fn run_sim_snapshots(out_dir: PathBuf, lib_dir: Option<PathBuf>) -> Result<()> {
@@ -363,8 +375,21 @@ fn run_sim_snapshots(out_dir: PathBuf, lib_dir: Option<PathBuf>) -> Result<()> {
     app.apply_action(Action::Sleep, &db, &mut display, &mut sys)?;
     display.save_png(&out_dir.join("13_sleep_screen.png"))?;
 
+    // 14. USB Computer Detected Prompt
+    app.handle_event(
+        InputEvent::ButtonDown(eidolon_hal::Button::Power),
+        &db,
+        &mut display,
+        &mut sys,
+    )?;
+    app.render_and_flush(&mut display)?;
+    sys.set_usb_connected(true);
+    app.poll_usb_change(&sys);
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("14_usb_prompt.png"))?;
+
     println!(
-        "Generated 13 snapshots in {} ({} total display flushes recorded).",
+        "Generated 14 snapshots in {} ({} total display flushes recorded).",
         out_dir.display(),
         display.history.len()
     );

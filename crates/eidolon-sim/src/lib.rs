@@ -177,6 +177,13 @@ pub struct SimSystem {
     pub sleep_requests: u32,
 }
 
+impl SimSystem {
+    pub fn set_usb_connected(&mut self, connected: bool) {
+        self.status.usb_connected = connected;
+        self.status.charging = connected;
+    }
+}
+
 impl SystemControl for SimSystem {
     fn status(&self) -> SystemStatus {
         self.status

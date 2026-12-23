@@ -62,6 +62,7 @@ impl KoboSystem {
         ]) {
             self.status.charging = st.eq_ignore_ascii_case("charging");
         }
+        self.status.usb_connected = read_usb_connected();
 
         if let Some(b) = self
             .white_led
@@ -123,6 +124,7 @@ impl SystemControl for KoboSystem {
         if let Some(st) = read_string_sysfs(&["/sys/class/power_supply/battery/status"]) {
             copy.charging = st.eq_ignore_ascii_case("charging");
         }
+        copy.usb_connected = read_usb_connected();
         copy
     }
 
@@ -170,4 +172,24 @@ fn read_string_sysfs(paths: &[&str]) -> Option<String> {
 
 fn read_u8_sysfs(paths: &[&str]) -> Option<u8> {
     read_string_sysfs(paths)?.parse::<u8>().ok()
+}
+
+/// Detect USB cable attachment on Kobo Sage (BD71828 PMIC + Sunxi fallback).
+fn read_usb_connected() -> bool {
+    // Kobo Sage (BD71828 PMIC) exports `/sys/class/power_supply/usb/online` (1 = plugged, 0 = unplugged).
+    if let Some(online) = read_string_sysfs(&[
+        "/sys/class/power_supply/usb/online",
+        "/sys/class/power_supply/charger/online",
+        "/sys/class/power_supply/ac/online",
+    ]) {
+        return online != "0";
+    }
+    // Fallback for Sunxi/NXP kernels without a dedicated `usb` power_supply node.
+    if let Some(st) = read_string_sysfs(&[
+        "/sys/class/power_supply/battery/status",
+        "/sys/class/power_supply/mc13892_bat/status",
+    ]) {
+        return !st.eq_ignore_ascii_case("discharging");
+    }
+    false
 }

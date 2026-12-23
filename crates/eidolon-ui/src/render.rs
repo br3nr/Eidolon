@@ -32,6 +32,7 @@ pub fn render_app(app: &mut EidolonApp, mode: RefreshMode) {
     match app.screen {
         Screen::Reader => draw_reader_screen(app),
         Screen::Sleep => draw_sleep_screen(app),
+        Screen::UsbConnected => draw_usb_connected_screen(app),
         _ => {
             draw_folio_header(app);
             match app.screen {
@@ -39,7 +40,7 @@ pub fn render_app(app: &mut EidolonApp, mode: RefreshMode) {
                 Screen::Notes => draw_notes_studio(app),
                 Screen::Addons => draw_catalogs(app),
                 Screen::Bench => draw_tools_screen(app),
-                Screen::Reader | Screen::Sleep => unreachable!(),
+                Screen::Reader | Screen::Sleep | Screen::UsbConnected => unreachable!(),
             }
         }
     }
@@ -52,6 +53,7 @@ pub fn render_app(app: &mut EidolonApp, mode: RefreshMode) {
         Overlay::ReaderHud => draw_reader_hud(app),
         Overlay::ReaderToc => draw_reader_toc(app),
         Overlay::NotebookPicker => draw_notebook_picker(app),
+        Overlay::UsbPrompt => draw_usb_prompt(app),
     }
 
     app.canvas.mark_full_dirty(mode);
@@ -695,8 +697,10 @@ fn draw_controls_sheet(app: &mut EidolonApp) {
         Action::Sleep,
     );
 
-    // Subtle bottom row: device colophon + Return to Kobo Nickel
+    // Subtle bottom row: device colophon + Connect USB + Return to Nickel
     let foot_y = sheet.bottom() - 102;
+    let nickel_r = Rect::new(sheet.right() - pad - 216, foot_y + 4, 216, 56);
+    let usb_r = Rect::new(nickel_r.x - 16 - 196, foot_y + 4, 196, 56);
     let colophon = format!(
         "{}  ·  {}×{}  ·  {}",
         app.device_info.model, app.device_info.width, app.device_info.height, app.device_info.backend
@@ -706,20 +710,34 @@ fn draw_controls_sheet(app: &mut EidolonApp) {
         &colophon,
         sheet.x + pad,
         foot_y + 22,
-        sheet.w as i32 - pad * 2 - 260,
+        (usb_r.x - 20 - (sheet.x + pad)).max(180),
         SERIF,
         FontWeight::Italic,
-        22.0,
+        21.0,
         theme::SLATE,
     );
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(sheet.right() - pad - 230, foot_y + 4, 230, 56),
+        usb_r,
+        "Connect USB",
+        if app.system_status.usb_connected {
+            ButtonStyle::Ink
+        } else {
+            ButtonStyle::Hairline
+        },
+        21.0,
+        Action::StartUsbMode,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        nickel_r,
         "Return to Nickel",
         ButtonStyle::Tinted,
-        22.0,
+        21.0,
         Action::ExitToNickel,
     );
 }
@@ -2309,5 +2327,130 @@ fn draw_notebook_picker(app: &mut EidolonApp) {
         ButtonStyle::Ink,
         23.0,
         Action::NotesNewNotebook,
+    );
+}
+
+/// Calm Paper & Ink "Computer Detected" prompt shown when a USB cable is plugged in.
+fn draw_usb_prompt(app: &mut EidolonApp) {
+    let w = app.canvas.width() as i32;
+    let h = app.canvas.height() as i32;
+    let sheet_w = 820u32;
+    let sheet_h = 380u32;
+    let sheet = Rect::new(
+        (w - sheet_w as i32) / 2,
+        (h - sheet_h as i32) / 2 - 40,
+        sheet_w,
+        sheet_h,
+    );
+    ui::paper_sheet(&mut app.canvas, sheet);
+
+    let pad = 52;
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "Computer Detected",
+        sheet.x + pad,
+        sheet.y + 46,
+        SERIF,
+        FontWeight::Bold,
+        40.0,
+        theme::INK,
+        TextAlign::Left,
+    );
+    ui::rule(
+        &mut app.canvas,
+        sheet.x + pad,
+        sheet.y + 114,
+        sheet.w - (pad * 2) as u32,
+    );
+    app.atlas.draw_text_wrapped_ex(
+        &mut app.canvas,
+        "Connect your Kobo Sage over USB to manage books or deploy updates. Eidolon will resume automatically once you eject and unplug.",
+        sheet.x + pad,
+        sheet.y + 142,
+        sheet.w as i32 - pad * 2,
+        36,
+        3,
+        SERIF,
+        FontWeight::Italic,
+        25.0,
+        theme::SLATE,
+    );
+
+    let btn_y = sheet.bottom() - 108;
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(sheet.x + pad, btn_y, 260, 64),
+        "Connect",
+        ButtonStyle::Ink,
+        25.0,
+        Action::StartUsbMode,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(sheet.right() - pad - 200, btn_y, 200, 64),
+        "Cancel",
+        ButtonStyle::Hairline,
+        24.0,
+        Action::DismissUsbPrompt,
+    );
+}
+
+/// Full-screen quiet stationery notice displayed while USB Mass Storage is mounted on the host PC.
+fn draw_usb_connected_screen(app: &mut EidolonApp) {
+    let w = app.canvas.width() as i32;
+    let h = app.canvas.height() as i32;
+
+    app.canvas
+        .stroke_rect(Rect::new(40, 40, (w - 80) as u32, (h - 80) as u32), 1, theme::HAIRLINE);
+
+    let cy = h / 2 - 120;
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "Eidolon",
+        w / 2,
+        cy - 90,
+        SERIF,
+        FontWeight::Bold,
+        34.0,
+        theme::SLATE,
+        TextAlign::Center,
+    );
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "Connected via USB",
+        w / 2,
+        cy,
+        SERIF,
+        FontWeight::Bold,
+        54.0,
+        theme::INK,
+        TextAlign::Center,
+    );
+    ui::rule(&mut app.canvas, w / 2 - 160, cy + 88, 320);
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "Your library is mounted on your computer as KOBOeReader.",
+        w / 2,
+        cy + 124,
+        SERIF,
+        FontWeight::Italic,
+        28.0,
+        theme::SLATE,
+        TextAlign::Center,
+    );
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "Eject KOBOeReader and unplug the cable to return to Eidolon.",
+        w / 2,
+        cy + 172,
+        SANS,
+        FontWeight::Regular,
+        23.0,
+        theme::GRAPHITE,
+        TextAlign::Center,
     );
 }

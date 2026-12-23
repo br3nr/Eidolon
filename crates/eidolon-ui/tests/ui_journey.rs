@@ -321,3 +321,35 @@ fn tab_navigation_uses_grayscale_and_live_ink_polishes_on_pen_up() {
     let lib_flush = app.render_and_flush(&mut display).unwrap().unwrap();
     assert_eq!(lib_flush.mode, RefreshMode::PartialGray);
 }
+
+#[test]
+fn usb_plugin_triggers_prompt_and_connect_signals_usb_mode() {
+    let (mut app, db, mut display, mut sys) = setup();
+    app.render_and_flush(&mut display).unwrap();
+
+    // Plugging in USB cable automatically shows the "Computer Detected" prompt
+    sys.set_usb_connected(true);
+    assert!(app.poll_usb_change(&sys));
+    assert_eq!(app.overlay, Overlay::UsbPrompt);
+    app.render_and_flush(&mut display).unwrap();
+
+    // Cancelling dismisses the prompt until cable is unplugged and replugged
+    app.apply_action(Action::DismissUsbPrompt, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.overlay, Overlay::None);
+    assert!(!app.poll_usb_change(&sys));
+
+    // Unplug + replug re-shows the prompt
+    sys.set_usb_connected(false);
+    app.poll_usb_change(&sys);
+    sys.set_usb_connected(true);
+    assert!(app.poll_usb_change(&sys));
+    assert_eq!(app.overlay, Overlay::UsbPrompt);
+
+    // Accepting "Connect" switches to Screen::UsbConnected and returns EnterUsbMode
+    let sig = app
+        .apply_action(Action::StartUsbMode, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(sig, AppSignal::EnterUsbMode);
+    assert_eq!(app.screen, Screen::UsbConnected);
+}

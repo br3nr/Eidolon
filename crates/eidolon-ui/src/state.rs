@@ -29,6 +29,7 @@ pub enum Screen {
     Bench,
     Reader,
     Sleep,
+    UsbConnected,
 }
 
 impl Screen {
@@ -42,6 +43,7 @@ impl Screen {
             Self::Bench => "Tools",
             Self::Reader => "Reader",
             Self::Sleep => "Resting",
+            Self::UsbConnected => "USB Storage",
         }
     }
 }
@@ -61,6 +63,7 @@ pub enum Overlay {
     ReaderHud,
     ReaderToc,
     NotebookPicker,
+    UsbPrompt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +105,8 @@ pub enum Action {
     CycleAutoSleep,
     FullRefresh,
     Sleep,
+    StartUsbMode,
+    DismissUsbPrompt,
     ExitToNickel,
     BenchRefresh(RefreshMode),
     ClearSketch,
@@ -131,6 +136,7 @@ pub struct HitTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppSignal {
     Continue,
+    EnterUsbMode,
     ExitToNickel,
 }
 
@@ -161,6 +167,8 @@ pub struct EidolonApp {
     pub settings: UserSettings,
     settings_path: Option<PathBuf>,
     sleep_return_screen: Screen,
+    usb_was_connected: bool,
+    usb_prompt_dismissed: bool,
     pub reader: Option<BookSession>,
     pub reader_page: Option<PageRender>,
     pub reader_bookmarks: Vec<BookmarkRecord>,
@@ -237,6 +245,8 @@ impl EidolonApp {
             settings: UserSettings::default(),
             settings_path: None,
             sleep_return_screen: Screen::Library,
+            usb_was_connected: system_status.usb_connected,
+            usb_prompt_dismissed: false,
             reader: None,
             reader_page: None,
             reader_bookmarks: Vec::new(),
@@ -423,6 +433,37 @@ impl EidolonApp {
         });
     }
 
+    /// Poll Kobo USB attachment state and show/dismiss the "Computer Detected"
+    /// prompt automatically whenever a USB cable is plugged in or removed.
+    pub fn poll_usb_change(&mut self, sys: &dyn SystemControl) -> bool {
+        let status = sys.status();
+        self.system_status = status;
+        let now_connected = status.usb_connected;
+        let prev = self.usb_was_connected;
+        self.usb_was_connected = now_connected;
+
+        if !now_connected {
+            self.usb_prompt_dismissed = false;
+            if self.overlay == Overlay::UsbPrompt {
+                self.overlay = Overlay::None;
+                self.force_redraw(RefreshMode::PartialGray);
+                return true;
+            }
+            return false;
+        }
+
+        if !prev
+            && !self.usb_prompt_dismissed
+            && !matches!(self.screen, Screen::Sleep | Screen::UsbConnected)
+            && self.overlay != Overlay::UsbPrompt
+        {
+            self.overlay = Overlay::UsbPrompt;
+            self.force_redraw(RefreshMode::PartialGray);
+            return true;
+        }
+        false
+    }
+
     /// True while a finger or stylus stroke is currently held down on a drawing surface.
     pub fn is_drawing_active(&self) -> bool {
         self.last_pen_pos.is_some()
@@ -513,6 +554,9 @@ impl EidolonApp {
                     if let Some(action) = self.hit_test(x, y) {
                         return self.apply_action(action, db, display, sys);
                     } else if self.overlay != Overlay::None {
+                        if self.overlay == Overlay::UsbPrompt {
+                            self.usb_prompt_dismissed = true;
+                        }
                         self.overlay = Overlay::None;
                         self.force_redraw(RefreshMode::PartialGray);
                     }
@@ -1001,6 +1045,21 @@ impl EidolonApp {
             Action::Sleep => {
                 self.enter_sleep(display, sys)?;
                 self.last_event_text = "Resting".to_string();
+            }
+            Action::StartUsbMode => {
+                self.persist_reader_progress(db);
+                self.overlay = Overlay::None;
+                self.screen = Screen::UsbConnected;
+                self.force_redraw(RefreshMode::FullClear);
+                self.render_and_flush(display)?;
+                return Ok(AppSignal::EnterUsbMode);
+            }
+            Action::DismissUsbPrompt => {
+                self.usb_prompt_dismissed = true;
+                if self.overlay == Overlay::UsbPrompt {
+                    self.overlay = Overlay::None;
+                    self.force_redraw(RefreshMode::PartialGray);
+                }
             }
             Action::ExitToNickel => {
                 return Ok(AppSignal::ExitToNickel);

@@ -193,6 +193,8 @@ pub struct SystemStatus {
     /// Battery level `0..=100`.
     pub battery_percent: u8,
     pub charging: bool,
+    /// True when a USB cable / host is detected via Kobo PMIC sysfs.
+    pub usb_connected: bool,
     /// Frontlight brightness `0..=100`.
     pub frontlight_brightness: u8,
     /// ComfortLight warmth `0..=100` (0 = cool white, 100 = warm amber).
@@ -205,6 +207,7 @@ impl Default for SystemStatus {
         Self {
             battery_percent: 87,
             charging: false,
+            usb_connected: false,
             frontlight_brightness: 35,
             frontlight_warmth: 25,
             wifi_enabled: false,

@@ -1,10 +1,25 @@
 #!/bin/sh
-# Safe NickelMenu launcher for Eidolon on Kobo Sage (N778 / Allwinner B300 Sunxi).
-# Modeled after Plato/KOReader's proven Kobo launch & Nickel restore sequence.
+# Safe NickelMenu launcher & USBMS supervisor for Eidolon on Kobo Sage (b300-ntx).
+# Modeled after Plato/KOReader's proven Kobo launch, USBMS, and Nickel restore sequence.
 
 EIDOLON_DIR="/mnt/onboard/.adds/eidolon"
+TMP_RUN="/tmp/eidolon-run"
 LOG_FILE="${EIDOLON_DIR}/eidolon.log"
 
+# Stage supervisor scripts into /tmp and re-exec from /tmp so NO shell holds
+# open file descriptors or cwd on /mnt/onboard when USB Mass Storage unmounts it.
+if [ "${EIDOLON_SUPERVISOR:-0}" != "1" ]; then
+    mkdir -p "${TMP_RUN}"
+    cp -f "${EIDOLON_DIR}/launch.sh" "${TMP_RUN}/launch.sh"
+    cp -f "${EIDOLON_DIR}/nickel.sh" "${TMP_RUN}/nickel.sh"
+    [ -f "${EIDOLON_DIR}/usbms.sh" ] && cp -f "${EIDOLON_DIR}/usbms.sh" "${TMP_RUN}/usbms.sh"
+    chmod +x "${TMP_RUN}/launch.sh" "${TMP_RUN}/nickel.sh"
+    [ -f "${TMP_RUN}/usbms.sh" ] && chmod +x "${TMP_RUN}/usbms.sh"
+    cd /tmp || exit 1
+    EIDOLON_SUPERVISOR=1 exec "${TMP_RUN}/launch.sh"
+fi
+
+cd /tmp || exit 1
 mkdir -p "${EIDOLON_DIR}"
 
 # Preserve Nickel environment variables before stopping nickel
@@ -41,11 +56,27 @@ done
 
 rm -f /tmp/nickel-hardware-status /run/kobo/udev/fifo
 
-cd "${EIDOLON_DIR}" || exit 1
-LIBC_FATAL_STDERR_=1 "${EIDOLON_DIR}/eidolon" >> "${LOG_FILE}" 2>&1
-RC=$?
-echo "[eidolon] exited with status ${RC} at $(date)" >> "${LOG_FILE}"
+while true; do
+    LIBC_FATAL_STDERR_=1 "${EIDOLON_DIR}/eidolon" >> "${LOG_FILE}" 2>&1
+    RC=$?
+    echo "[eidolon] exited with status ${RC} at $(date)" >> "${LOG_FILE}"
+
+    # Exit code 42 = user accepted USB Mass Storage ("Connect") inside Eidolon.
+    if [ "${RC}" -eq 42 ] && [ -x "${TMP_RUN}/usbms.sh" ]; then
+        "${TMP_RUN}/usbms.sh"
+        # Append USBMS session log once /mnt/onboard is remounted, then relaunch Eidolon!
+        if [ -f /tmp/eidolon-usbms.log ] && [ -d "${EIDOLON_DIR}" ]; then
+            cat /tmp/eidolon-usbms.log >> "${LOG_FILE}" 2>/dev/null || true
+        fi
+        # Refresh staged scripts in case an updated Eidolon was just deployed over USB
+        [ -f "${EIDOLON_DIR}/usbms.sh" ] && cp -f "${EIDOLON_DIR}/usbms.sh" "${TMP_RUN}/usbms.sh" && chmod +x "${TMP_RUN}/usbms.sh"
+        [ -f "${EIDOLON_DIR}/nickel.sh" ] && cp -f "${EIDOLON_DIR}/nickel.sh" "${TMP_RUN}/nickel.sh" && chmod +x "${TMP_RUN}/nickel.sh"
+        continue
+    fi
+
+    break
+done
 
 # Restore Kobo stock UI cleanly
-"${EIDOLON_DIR}/nickel.sh" >> "${LOG_FILE}" 2>&1 &
+"${TMP_RUN}/nickel.sh" >> "${LOG_FILE}" 2>&1 &
 exit 0
