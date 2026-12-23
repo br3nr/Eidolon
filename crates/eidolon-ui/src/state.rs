@@ -2,6 +2,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
+use eidolon_addons::{
+    download_asset, fetch_provider_catalog, AddonRegistry, CatalogItem,
+};
 use eidolon_gfx::{Canvas, FontAtlas};
 use eidolon_hal::{
     Button, DeviceInfo, Display, InputEvent, Rect, RefreshMode, RefreshReport, SystemControl,
@@ -102,6 +105,10 @@ pub enum Action {
     NotesUndo,
     NotesClearPage,
     NotesExportSvg,
+    AddonsBrowseProvider(usize),
+    AddonsLoadDemoCatalog,
+    AddonsBackToProviders,
+    AddonsDownloadItem(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +163,12 @@ pub struct EidolonApp {
     pub active_pen_tool: PenTool,
     pub active_note_strokes: Vec<VectorStroke>,
     pub notes_status: String,
+    pub addons_registry: AddonRegistry,
+    pub addons_download_dir: PathBuf,
+    pub addons_thumb_dir: PathBuf,
+    pub active_catalog_title: Option<String>,
+    pub catalog_items: Vec<CatalogItem>,
+    pub addons_status: String,
     active_stroke_buf: Vec<StrokePoint>,
     active_stroke_tool: PenTool,
     last_pen_pos: Option<(i32, i32)>,
@@ -217,6 +230,12 @@ impl EidolonApp {
             active_pen_tool: PenTool::MediumPen,
             active_note_strokes,
             notes_status: "MPP 2.0 A2 direct ink active — strokes auto-save to SQLite".to_string(),
+            addons_registry: AddonRegistry::default(),
+            addons_download_dir: PathBuf::from("out/downloads"),
+            addons_thumb_dir: PathBuf::from("out/thumbs"),
+            active_catalog_title: None,
+            catalog_items: Vec::new(),
+            addons_status: "Edit /mnt/onboard/.adds/eidolon/addons.json to add OPDS or manifest.json URLs.".to_string(),
             active_stroke_buf: Vec::new(),
             active_stroke_tool: PenTool::MediumPen,
             last_pen_pos: None,
@@ -236,6 +255,19 @@ impl EidolonApp {
         self.active_notebook_idx = 0;
         self.active_note_page = 0;
         self.reload_active_note_strokes()?;
+        Ok(())
+    }
+
+    /// Attach a persistent on-device `addons.json` registry and download directory.
+    pub fn attach_addons_storage(
+        &mut self,
+        registry_path: &std::path::Path,
+        download_dir: PathBuf,
+        thumb_dir: PathBuf,
+    ) -> Result<()> {
+        self.addons_registry = AddonRegistry::load_or_init(registry_path)?;
+        self.addons_download_dir = download_dir;
+        self.addons_thumb_dir = thumb_dir;
         Ok(())
     }
 
@@ -854,6 +886,86 @@ impl EidolonApp {
                         &self.active_note_strokes,
                     )?;
                     self.notes_status = format!("Exported SVG -> {}", out.display());
+                    self.force_redraw(RefreshMode::FastDu);
+                }
+            }
+            Action::AddonsBrowseProvider(idx) => {
+                if let Some(provider) = self.addons_registry.providers.get(idx).cloned() {
+                    self.addons_status = format!("Fetching {}...", provider.name);
+                    match fetch_provider_catalog(&provider) {
+                        Ok(res) => {
+                            self.active_catalog_title = Some(res.feed_title);
+                            self.catalog_items = res.items;
+                            self.addons_status =
+                                format!("Loaded {} items from {}", self.catalog_items.len(), provider.name);
+                        }
+                        Err(err) => {
+                            self.addons_status = format!("Fetch failed ({}): {err}", provider.name);
+                        }
+                    }
+                    self.force_redraw(RefreshMode::PartialGray);
+                }
+            }
+            Action::AddonsLoadDemoCatalog => {
+                self.active_catalog_title = Some("Standard Ebooks & Indie OC (Demo Feed)".to_string());
+                self.catalog_items = vec![
+                    CatalogItem {
+                        id: "se-meditations".to_string(),
+                        title: "Meditations".to_string(),
+                        author: "Marcus Aurelius".to_string(),
+                        format: "EPUB".to_string(),
+                        summary: "Public-domain Stoic philosophy edition typeset by Standard Ebooks.".to_string(),
+                        download_url: Some("https://standardebooks.org/ebooks/marcus-aurelius/meditations/george-long/downloads/marcus-aurelius_meditations_george-long.epub".to_string()),
+                        nav_url: None,
+                    },
+                    CatalogItem {
+                        id: "se-frankenstein".to_string(),
+                        title: "Frankenstein".to_string(),
+                        author: "Mary Shelley".to_string(),
+                        format: "EPUB".to_string(),
+                        summary: "The 1818 classic gothic novel in clean semantic EPUB.".to_string(),
+                        download_url: Some("https://standardebooks.org/ebooks/mary-shelley/frankenstein/downloads/mary-shelley_frankenstein.epub".to_string()),
+                        nav_url: None,
+                    },
+                    CatalogItem {
+                        id: "oc-starlight".to_string(),
+                        title: "Starlight Drifter Vol. 01 (CC-BY OC)".to_string(),
+                        author: "Indie Creator Feed".to_string(),
+                        format: "CBZ".to_string(),
+                        summary: "Creator-distributed original sci-fi comic served via Eidolon manifest.json.".to_string(),
+                        download_url: None,
+                        nav_url: None,
+                    },
+                ];
+                self.addons_status = "Showing demo catalog (connect Wi-Fi to browse live OPDS / manifest.json feeds)".to_string();
+                self.force_redraw(RefreshMode::PartialGray);
+            }
+            Action::AddonsBackToProviders => {
+                self.active_catalog_title = None;
+                self.catalog_items.clear();
+                self.force_redraw(RefreshMode::FastDu);
+            }
+            Action::AddonsDownloadItem(idx) => {
+                if let Some(item) = self.catalog_items.get(idx).cloned() {
+                    if let Some(ref url) = item.download_url {
+                        match download_asset(url, &item.title, &item.format, &self.addons_download_dir) {
+                            Ok(saved) => {
+                                let _ = eidolon_library::scan_directory(
+                                    &self.addons_download_dir,
+                                    &self.addons_thumb_dir,
+                                    db,
+                                );
+                                let _ = self.reload_books(db);
+                                self.addons_status =
+                                    format!("Saved & indexed: {}", saved.file_name().unwrap_or_default().to_string_lossy());
+                            }
+                            Err(err) => {
+                                self.addons_status = format!("Download failed: {err}");
+                            }
+                        }
+                    } else {
+                        self.addons_status = format!("No direct download URL for '{}'", item.title);
+                    }
                     self.force_redraw(RefreshMode::FastDu);
                 }
             }

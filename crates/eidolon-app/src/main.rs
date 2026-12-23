@@ -86,6 +86,11 @@ fn run_kobo(args: &[String]) -> Result<()> {
         &data_dir.join("notes.db"),
         books_root.join("EidolonNotes"),
     );
+    let _ = app.attach_addons_storage(
+        &data_dir.join("addons.json"),
+        books_root.join("Downloads/Eidolon"),
+        thumb_dir.clone(),
+    );
     app.scanning = true;
     if let Some(report) = app.render_and_flush(&mut display)? {
         eprintln!(
@@ -262,10 +267,13 @@ fn run_sim_snapshots(out_dir: PathBuf, lib_dir: Option<PathBuf>) -> Result<()> {
     app.render_and_flush(&mut display)?;
     display.save_png(&out_dir.join("07_notes_preview.png"))?;
 
-    // 8. Addons Preview
+    // 8. Addons Providers & Demo Catalog Browser
     app.apply_action(Action::SwitchScreen(Screen::Addons), &db, &mut display, &mut sys)?;
     app.render_and_flush(&mut display)?;
-    display.save_png(&out_dir.join("08_addons_preview.png"))?;
+    display.save_png(&out_dir.join("08_addons_providers.png"))?;
+    app.apply_action(Action::AddonsLoadDemoCatalog, &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("08b_addons_catalog.png"))?;
 
     // 9. EPUB Reader (Page 1, distraction-free)
     app.apply_action(Action::SwitchScreen(Screen::Library), &db, &mut display, &mut sys)?;

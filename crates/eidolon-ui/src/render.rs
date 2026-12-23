@@ -1338,84 +1338,210 @@ fn draw_notes_preview(app: &mut EidolonApp) {
 
 fn draw_addons_preview(app: &mut EidolonApp) {
     let w = app.canvas.width() as i32;
-    let y0 = CONTENT_Y + 30;
-    app.atlas.draw_text_ex(
-        &mut app.canvas,
-        "CATALOGS & ADDON PROVIDERS",
-        MARGIN_X,
-        y0,
-        UI_FONT,
-        FontWeight::Bold,
-        30.0,
-        theme::FOREGROUND,
-        TextAlign::Left,
-    );
-    app.atlas.draw_text_ex(
-        &mut app.canvas,
-        "Protocol-driven OPDS 1.2/2.0 catalogs + Stremio-style stateless HTTP manifest.json plugins.",
-        MARGIN_X,
-        y0 + 48,
-        BODY_FONT,
-        FontWeight::Regular,
-        26.0,
-        theme::MUTED_FOREGROUND,
-        TextAlign::Left,
-    );
+    let h = app.canvas.height() as i32;
+    let y0 = CONTENT_Y + 26;
 
-    let cards = [
-        (
-            "OPDS 1.2 / 2.0 CATALOGS",
-            "Connect Calibre-Web, Komga, Kavita, Standard Ebooks, or Project Gutenberg feeds directly.",
-            "PHASE 4",
-        ),
-        (
-            "EIDOLON HTTP ADDON PROTOCOL (MANIFEST.JSON)",
-            "Add any user-supplied manifest URL exposing /catalog, /search, /meta, and /download endpoints.",
-            "PHASE 4",
-        ),
-        (
-            "AUTO-IMPORT & MANGA PIPELINE",
-            "Downloaded EPUB/CBZ/PDF files index straight into SQLite with optional KCC-style dithering & spread splitting.",
-            "PHASE 2 + 4",
-        ),
-    ];
-
-    for (i, (title, desc, tag)) in cards.iter().enumerate() {
-        let cy = y0 + 128 + (i as i32) * 236;
-        let r = Rect::new(MARGIN_X, cy, (w - MARGIN_X * 2) as u32, 204);
-        ui::card(&mut app.canvas, r, theme::CARD, theme::BORDER, 2);
-        app.atlas.draw_text_ex(
+    if let Some(feed_title) = app.active_catalog_title.clone() {
+        // Live Catalog Browser view
+        ui::button(
             &mut app.canvas,
-            title,
-            r.x + 32,
-            r.y + 30,
+            &mut app.atlas,
+            &mut app.hits,
+            Rect::new(MARGIN_X, y0, 220, 60),
+            "< PROVIDERS",
+            ButtonVariant::Outline,
+            21.0,
+            Action::AddonsBackToProviders,
+        );
+        app.atlas.draw_text_ellipsis_ex(
+            &mut app.canvas,
+            &feed_title.to_ascii_uppercase(),
+            MARGIN_X + 244,
+            y0 + 14,
+            w - MARGIN_X * 2 - 244,
             UI_FONT,
             FontWeight::Bold,
-            26.0,
+            27.0,
+            theme::FOREGROUND,
+        );
+
+        let items = app.catalog_items.clone();
+        let mut cy = y0 + 88;
+        for (idx, item) in items.iter().take(7).enumerate() {
+            let r = Rect::new(MARGIN_X, cy, (w - MARGIN_X * 2) as u32, 200);
+            ui::card(&mut app.canvas, r, theme::CARD, theme::BORDER, 2);
+
+            ui::badge(
+                &mut app.canvas,
+                &mut app.atlas,
+                Rect::new(r.x + 28, r.y + 24, 96, 36),
+                &item.format,
+                BadgeVariant::Default,
+            );
+            app.atlas.draw_text_ellipsis_ex(
+                &mut app.canvas,
+                &item.title,
+                r.x + 142,
+                r.y + 22,
+                r.w as i32 - 390,
+                BODY_FONT,
+                FontWeight::Bold,
+                31.0,
+                theme::FOREGROUND,
+            );
+            app.atlas.draw_text_ellipsis_ex(
+                &mut app.canvas,
+                &item.author,
+                r.x + 28,
+                r.y + 72,
+                r.w as i32 - 280,
+                UI_FONT,
+                FontWeight::Regular,
+                20.0,
+                theme::MUTED_FOREGROUND,
+            );
+            app.atlas.draw_text_wrapped_ex(
+                &mut app.canvas,
+                &item.summary,
+                r.x + 28,
+                r.y + 110,
+                r.w as i32 - 280,
+                32,
+                2,
+                BODY_FONT,
+                FontWeight::Regular,
+                23.0,
+                theme::FOREGROUND,
+            );
+
+            let has_dl = item.download_url.is_some();
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(r.right() - 224, r.y + 62, 196, 74),
+                if has_dl { "DOWNLOAD" } else { "NO LINK" },
+                if has_dl {
+                    ButtonVariant::Default
+                } else {
+                    ButtonVariant::Secondary
+                },
+                21.0,
+                Action::AddonsDownloadItem(idx),
+            );
+            cy += 216;
+        }
+    } else {
+        // Installed Providers list
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            "CATALOGS & ADDON PROVIDERS",
+            MARGIN_X,
+            y0,
+            UI_FONT,
+            FontWeight::Bold,
+            28.0,
             theme::FOREGROUND,
             TextAlign::Left,
         );
-        ui::badge(
+        ui::button(
             &mut app.canvas,
             &mut app.atlas,
-            Rect::new(r.right() - 184, r.y + 24, 152, 36),
-            tag,
-            BadgeVariant::Default,
+            &mut app.hits,
+            Rect::new(w - MARGIN_X - 260, y0 - 8, 260, 58),
+            "DEMO CATALOG",
+            ButtonVariant::Outline,
+            20.0,
+            Action::AddonsLoadDemoCatalog,
         );
-        app.atlas.draw_text_wrapped_ex(
+        app.atlas.draw_text_ex(
             &mut app.canvas,
-            desc,
-            r.x + 32,
-            r.y + 90,
-            r.w as i32 - 64,
-            36,
-            2,
+            "Connect OPDS 1.2 feeds or Stremio-style manifest.json providers via addons.json.",
+            MARGIN_X,
+            y0 + 52,
             BODY_FONT,
             FontWeight::Regular,
-            26.0,
+            25.0,
             theme::MUTED_FOREGROUND,
+            TextAlign::Left,
         );
+
+        let providers = app.addons_registry.providers.clone();
+        let mut cy = y0 + 114;
+        for (idx, p) in providers.iter().take(6).enumerate() {
+            let r = Rect::new(MARGIN_X, cy, (w - MARGIN_X * 2) as u32, 224);
+            ui::card(&mut app.canvas, r, theme::CARD, theme::BORDER, 2);
+
+            ui::badge(
+                &mut app.canvas,
+                &mut app.atlas,
+                Rect::new(r.x + 28, r.y + 24, 136, 36),
+                p.kind.label(),
+                BadgeVariant::Default,
+            );
+            app.atlas.draw_text_ellipsis_ex(
+                &mut app.canvas,
+                &p.name,
+                r.x + 182,
+                r.y + 22,
+                r.w as i32 - 440,
+                BODY_FONT,
+                FontWeight::Bold,
+                31.0,
+                theme::FOREGROUND,
+            );
+            app.atlas.draw_text_ellipsis_ex(
+                &mut app.canvas,
+                &p.url,
+                r.x + 28,
+                r.y + 74,
+                r.w as i32 - 280,
+                UI_FONT,
+                FontWeight::Regular,
+                19.0,
+                theme::SUBTLE_FOREGROUND,
+            );
+            app.atlas.draw_text_wrapped_ex(
+                &mut app.canvas,
+                &p.description,
+                r.x + 28,
+                r.y + 114,
+                r.w as i32 - 280,
+                34,
+                2,
+                BODY_FONT,
+                FontWeight::Regular,
+                24.0,
+                theme::MUTED_FOREGROUND,
+            );
+
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(r.right() - 224, r.y + 74, 196, 74),
+                "BROWSE",
+                ButtonVariant::Default,
+                22.0,
+                Action::AddonsBrowseProvider(idx),
+            );
+            cy += 242;
+        }
     }
+
+    // Bottom status bar
+    ui::separator(&mut app.canvas, MARGIN_X, h - 74, (w - MARGIN_X * 2) as u32, false);
+    app.atlas.draw_text_ellipsis_ex(
+        &mut app.canvas,
+        &app.addons_status,
+        MARGIN_X,
+        h - 52,
+        w - MARGIN_X * 2,
+        UI_FONT,
+        FontWeight::Regular,
+        20.0,
+        theme::MUTED_FOREGROUND,
+    );
 }
 
 fn draw_reader_screen(app: &mut EidolonApp) {

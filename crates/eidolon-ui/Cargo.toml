@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+eidolon-addons = { path = "../eidolon-addons" }
 eidolon-gfx = { path = "../eidolon-gfx" }
 eidolon-hal = { path = "../eidolon-hal" }
 eidolon-library = { path = "../eidolon-library" }
