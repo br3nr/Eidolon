@@ -25,6 +25,9 @@ pub struct UserSettings {
     /// Swap Kobo Sage physical page-turn buttons (top <-> bottom) for left/right grip preference.
     #[serde(default)]
     pub swap_page_buttons: bool,
+    /// Invert reader pages (white ink on deep black paper) for low-light night reading.
+    #[serde(default)]
+    pub night_mode: bool,
     /// Idle minutes before rendering the book-cover sleep screen & suspending (0 = Off).
     pub auto_sleep_mins: u16,
     pub list_view: bool,
@@ -51,6 +54,7 @@ impl Default for UserSettings {
             manga_flash_every: 3,
             reader_font: default_reader_font(),
             swap_page_buttons: false,
+            night_mode: false,
             auto_sleep_mins: 10,
             list_view: false,
         }

@@ -1825,6 +1825,11 @@ fn draw_reader_screen(app: &mut EidolonApp) {
         }
     }
 
+    // True Night Reading Mode: invert page into calm deep-black paper with crisp silver-white ink.
+    if app.settings.night_mode {
+        app.canvas.invert_rect(full_page);
+    }
+
     let is_manga_rtl = app
         .reader
         .as_ref()
@@ -2138,11 +2143,29 @@ fn draw_reader_hud(app: &mut EidolonApp) {
                 &mut app.canvas,
                 &mut app.atlas,
                 &mut app.hits,
-                Rect::new(MARGIN_X + 622, ctrl_y, 210, 62),
+                Rect::new(MARGIN_X + 622, ctrl_y, 200, 62),
                 &format!("Margins: {margin}"),
                 ButtonStyle::Hairline,
                 21.0,
                 Action::ReaderCycleMargin,
+            );
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(MARGIN_X + 838, ctrl_y, 170, 62),
+                if app.settings.night_mode {
+                    "Night: On"
+                } else {
+                    "Night: Off"
+                },
+                if app.settings.night_mode {
+                    ButtonStyle::Ink
+                } else {
+                    ButtonStyle::Hairline
+                },
+                21.0,
+                Action::ToggleNightMode,
             );
             ui::button(
                 &mut app.canvas,

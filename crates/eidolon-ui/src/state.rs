@@ -108,6 +108,7 @@ pub enum Action {
     ToggleWifi,
     ToggleWifiServer,
     ToggleSwapButtons,
+    ToggleNightMode,
     CycleAutoSleep,
     FullRefresh,
     Sleep,
@@ -236,6 +237,7 @@ pub struct EidolonApp {
     last_pen_pos: Option<(i32, i32)>,
     last_ink_flush: Instant,
     edge_swipe: Option<EdgeSwipeState>,
+    touch_down_pos: Option<(i32, i32)>,
     pub hits: Vec<HitTarget>,
     thumb_cache: HashMap<PathBuf, Option<RawThumbnail>>,
     pub atlas: FontAtlas,
@@ -324,6 +326,7 @@ impl EidolonApp {
             last_pen_pos: None,
             last_ink_flush: Instant::now(),
             edge_swipe: None,
+            touch_down_pos: None,
             hits: Vec::new(),
             thumb_cache: HashMap::new(),
             atlas: FontAtlas::new(),
@@ -629,10 +632,44 @@ impl EidolonApp {
                     return Ok(AppSignal::Continue);
                 }
                 if self.handle_edge_swipe(x, y, phase, display, sys)? {
+                    self.touch_down_pos = None;
                     return Ok(AppSignal::Continue);
                 }
-                if phase == TouchPhase::Up {
+                if phase == TouchPhase::Down {
+                    self.touch_down_pos = Some((x, y));
+                } else if phase == TouchPhase::Up {
                     self.last_pen_pos = None;
+                    // Deliberate horizontal swipe in Reader or Library turns pages cleanly.
+                    if self.overlay == Overlay::None
+                        && matches!(self.screen, Screen::Reader | Screen::Library)
+                    {
+                        if let Some((sx, sy)) = self.touch_down_pos.take() {
+                            let dx = x - sx;
+                            let dy = (y - sy).abs();
+                            if dx.abs() >= 90 && dx.abs() >= dy * 2 {
+                                let is_manga_rtl = self.screen == Screen::Reader
+                                    && self
+                                        .reader
+                                        .as_ref()
+                                        .is_some_and(|s| s.kind == ReaderKind::Manga && s.manga_options().rtl);
+                                let swipe_left = dx < 0;
+                                let action = if is_manga_rtl {
+                                    if swipe_left {
+                                        Action::PrevPage
+                                    } else {
+                                        Action::NextPage
+                                    }
+                                } else if swipe_left {
+                                    Action::NextPage
+                                } else {
+                                    Action::PrevPage
+                                };
+                                return self.apply_action(action, db, display, sys);
+                            }
+                        }
+                    } else {
+                        self.touch_down_pos = None;
+                    }
                     if let Some(action) = self.hit_test(x, y) {
                         return self.apply_action(action, db, display, sys);
                     } else if self.overlay != Overlay::None {
@@ -792,12 +829,21 @@ impl EidolonApp {
         let rel_x = (x - origin_x).clamp(0, i32::from(i16::MAX)) as i16;
         let rel_y = (y - origin_y).clamp(0, i32::from(i16::MAX)) as i16;
 
+        let tool_gray = |t: PenTool, night: bool| -> u8 {
+            if in_reader && night {
+                255 - t.gray()
+            } else {
+                t.gray()
+            }
+        };
+        let night = self.settings.night_mode;
+
         match phase {
             TouchPhase::Down => {
                 self.last_pen_pos = Some((x, y));
                 let width = tool.stroke_width(pressure);
                 let radius = (width / 2).max(1);
-                let gray = tool.gray();
+                let gray = tool_gray(tool, night);
                 self.canvas.fill_circle(x, y, radius, gray);
                 let pad = radius + 8;
                 let dirty = Rect::new(
@@ -834,7 +880,7 @@ impl EidolonApp {
             TouchPhase::Move => {
                 let (x0, y0) = self.last_pen_pos.unwrap_or((x, y));
                 let width = tool.stroke_width(pressure);
-                let gray = tool.gray();
+                let gray = tool_gray(tool, night);
                 self.canvas.draw_line(x0, y0, x, y, width, gray);
                 let pad = width + 8;
                 let min_x = x0.min(x) - pad;
@@ -1310,6 +1356,11 @@ impl EidolonApp {
                 self.settings.swap_page_buttons = !self.settings.swap_page_buttons;
                 self.save_settings();
                 self.force_redraw(RefreshMode::PartialGray);
+            }
+            Action::ToggleNightMode => {
+                self.settings.night_mode = !self.settings.night_mode;
+                self.save_settings();
+                self.force_redraw(RefreshMode::FullClear);
             }
             Action::CycleAutoSleep => {
                 self.settings.cycle_auto_sleep();
