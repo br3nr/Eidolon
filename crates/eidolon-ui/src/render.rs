@@ -15,7 +15,9 @@ use crate::components::{
     theme::{self, NUM, SANS, SERIF},
     ButtonStyle,
 };
-use crate::state::{Action, EidolonApp, HitTarget, LibraryViewMode, Overlay, Screen};
+use crate::state::{
+    Action, EdgeSwipeKind, EidolonApp, HitTarget, LibraryViewMode, Overlay, Screen,
+};
 
 const MARGIN_X: i32 = 56;
 const HEADER_H: i32 = 108;
@@ -2648,6 +2650,60 @@ fn draw_usb_connected_screen(app: &mut EidolonApp) {
         theme::GRAPHITE,
         TextAlign::Center,
     );
+}
+
+/// Crisp high-contrast B&W Paper & Ink indicator strip shown while sliding
+/// the left edge (Frontlight) or right edge (Warmth). Designed strictly in
+/// pure black/white so `FastA2` updates it cleanly in ~100ms with zero flash.
+pub fn draw_edge_swipe_toast(app: &mut EidolonApp, kind: EdgeSwipeKind, value: u8) -> Rect {
+    let w = app.canvas.width() as i32;
+    let tw = 400u32;
+    let th = 72u32;
+    let r = Rect::new((w - tw as i32) / 2, 24, tw, th);
+
+    app.canvas.fill_rect(r, theme::PAPER);
+    app.canvas.stroke_rect(r, 2, theme::INK);
+
+    let label = match kind {
+        EdgeSwipeKind::Brightness => "Frontlight",
+        EdgeSwipeKind::Warmth => "Warmth",
+    };
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        label,
+        r.x + 24,
+        r.y + 18,
+        SERIF,
+        FontWeight::Bold,
+        26.0,
+        theme::INK,
+        TextAlign::Left,
+    );
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        &format!("{value}%"),
+        r.right() - 24,
+        r.y + 20,
+        NUM,
+        FontWeight::Bold,
+        24.0,
+        theme::INK,
+        TextAlign::Right,
+    );
+
+    // Pure black/white progress thread along the bottom of the toast
+    let bar_x = r.x + 24;
+    let bar_y = r.bottom() - 14;
+    let bar_w = r.w - 48;
+    app.canvas
+        .stroke_rect(Rect::new(bar_x, bar_y, bar_w, 6), 1, theme::INK);
+    let fill_w = ((u32::from(value.min(100)) * bar_w) / 100).min(bar_w);
+    if fill_w > 0 {
+        app.canvas
+            .fill_rect(Rect::new(bar_x, bar_y, fill_w, 6), theme::INK);
+    }
+
+    r
 }
 
 /// Quiet local 24-hour clock string (`HH:MM`) using POSIX `localtime_r` (zero dependencies).

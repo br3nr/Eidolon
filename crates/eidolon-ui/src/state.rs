@@ -149,6 +149,24 @@ pub enum AppSignal {
     ExitToNickel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeSwipeKind {
+    Brightness,
+    Warmth,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EdgeSwipeState {
+    kind: EdgeSwipeKind,
+    start_x: i32,
+    start_y: i32,
+    start_val: u8,
+    last_val: u8,
+    engaged: bool,
+    shown_toast: bool,
+    last_toast_flush: Instant,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct StrokeSegment {
     pub x0: i32,
@@ -217,6 +235,7 @@ pub struct EidolonApp {
     active_stroke_bounds: Option<Rect>,
     last_pen_pos: Option<(i32, i32)>,
     last_ink_flush: Instant,
+    edge_swipe: Option<EdgeSwipeState>,
     pub hits: Vec<HitTarget>,
     thumb_cache: HashMap<PathBuf, Option<RawThumbnail>>,
     pub atlas: FontAtlas,
@@ -304,6 +323,7 @@ impl EidolonApp {
             active_stroke_bounds: None,
             last_pen_pos: None,
             last_ink_flush: Instant::now(),
+            edge_swipe: None,
             hits: Vec::new(),
             thumb_cache: HashMap::new(),
             atlas: FontAtlas::new(),
@@ -608,6 +628,9 @@ impl EidolonApp {
                     self.handle_sketch_point(x, y, phase, 2048, false, display)?;
                     return Ok(AppSignal::Continue);
                 }
+                if self.handle_edge_swipe(x, y, phase, display, sys)? {
+                    return Ok(AppSignal::Continue);
+                }
                 if phase == TouchPhase::Up {
                     self.last_pen_pos = None;
                     if let Some(action) = self.hit_test(x, y) {
@@ -623,6 +646,122 @@ impl EidolonApp {
             }
         }
         Ok(AppSignal::Continue)
+    }
+
+    /// Handle Kobo-style vertical edge swipes:
+    /// - Left edge (`x < 180`) swipe up/down -> Frontlight Brightness (0..=100%)
+    /// - Right edge (`x >= width - 180`) swipe up/down -> ComfortLight Warmth (0..=100%)
+    ///
+    /// Returns `Ok(true)` if the touch was consumed by an engaged edge swipe (so a
+    /// swipe on a book's left/right edge never triggers an accidental page turn).
+    fn handle_edge_swipe(
+        &mut self,
+        x: i32,
+        y: i32,
+        phase: TouchPhase,
+        display: &mut dyn Display,
+        sys: &mut dyn SystemControl,
+    ) -> Result<bool> {
+        let allowed_screen = self.overlay == Overlay::None
+            && matches!(self.screen, Screen::Reader | Screen::Library | Screen::Addons);
+        let w = self.canvas.width() as i32;
+        const EDGE_W: i32 = 180;
+
+        match phase {
+            TouchPhase::Down => {
+                self.edge_swipe = None;
+                if allowed_screen {
+                    let kind = if x < EDGE_W {
+                        Some(EdgeSwipeKind::Brightness)
+                    } else if x >= w - EDGE_W {
+                        Some(EdgeSwipeKind::Warmth)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = kind {
+                        let start_val = match kind {
+                            EdgeSwipeKind::Brightness => self.system_status.frontlight_brightness,
+                            EdgeSwipeKind::Warmth => self.system_status.frontlight_warmth,
+                        };
+                        self.edge_swipe = Some(EdgeSwipeState {
+                            kind,
+                            start_x: x,
+                            start_y: y,
+                            start_val,
+                            last_val: start_val,
+                            engaged: false,
+                            shown_toast: false,
+                            last_toast_flush: Instant::now(),
+                        });
+                    }
+                }
+                Ok(false)
+            }
+            TouchPhase::Move => {
+                let Some(mut st) = self.edge_swipe else {
+                    return Ok(false);
+                };
+                let dy = st.start_y - y; // positive = swipe UP (brighter / warmer)
+                let dx = (x - st.start_x).abs();
+                if !st.engaged {
+                    if dx > 64 && dx > dy.abs() {
+                        self.edge_swipe = None;
+                        return Ok(false);
+                    }
+                    if dy.abs() >= 48 && dy.abs() >= dx * 2 {
+                        st.engaged = true;
+                    } else {
+                        self.edge_swipe = Some(st);
+                        return Ok(false);
+                    }
+                }
+
+                // ~1100 px vertical travel covers full 0..=100% range
+                let delta = (dy * 100) / 1100;
+                let raw = (i32::from(st.start_val) + delta).clamp(0, 100) as u8;
+                let target = match st.kind {
+                    EdgeSwipeKind::Brightness => ((raw + 1) / 2 * 2).min(100),
+                    EdgeSwipeKind::Warmth => ((raw + 5) / 10 * 10).min(100),
+                };
+
+                if target != st.last_val || !st.shown_toast {
+                    match st.kind {
+                        EdgeSwipeKind::Brightness => {
+                            sys.set_frontlight(target, self.system_status.frontlight_warmth)?;
+                        }
+                        EdgeSwipeKind::Warmth => {
+                            sys.set_frontlight(self.system_status.frontlight_brightness, target)?;
+                        }
+                    }
+                    self.system_status = sys.status();
+                    st.last_val = target;
+
+                    if !st.shown_toast
+                        || st.last_toast_flush.elapsed() >= Duration::from_millis(120)
+                    {
+                        let toast_r = render::draw_edge_swipe_toast(self, st.kind, target);
+                        self.canvas.mark_dirty(toast_r, RefreshMode::FastA2);
+                        if let Some(r) = self.canvas.flush(display)? {
+                            self.last_refresh = Some(r);
+                        }
+                        st.shown_toast = true;
+                        st.last_toast_flush = Instant::now();
+                    }
+                }
+                self.edge_swipe = Some(st);
+                Ok(true)
+            }
+            TouchPhase::Up => {
+                if let Some(st) = self.edge_swipe.take() {
+                    if st.engaged {
+                        // Cleanly remove the temporary edge-swipe toast without turning the page.
+                        self.force_redraw(RefreshMode::PartialGray);
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
     }
 
     fn handle_sketch_point(

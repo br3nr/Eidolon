@@ -467,3 +467,81 @@ fn reader_font_cycle_swap_buttons_and_catalog_search_work() {
     assert_eq!(app.catalog_items.len(), 1);
     assert_eq!(app.catalog_items[0].title, "Frankenstein");
 }
+
+#[test]
+fn edge_swipes_adjust_brightness_and_warmth_without_turning_pages() {
+    let (mut app, db, mut display, mut sys) = setup();
+    app.render_and_flush(&mut display).unwrap();
+
+    // Open EPUB on page 0
+    app.apply_action(Action::StartReading(0), &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::JumpToPage(0), &db, &mut display, &mut sys)
+        .unwrap();
+    app.render_and_flush(&mut display).unwrap();
+
+    let start_b = app.system_status.frontlight_brightness;
+    let start_w = app.system_status.frontlight_warmth;
+
+    // 1. Swipe UP on left edge (x = 60) -> increases Brightness without turning page
+    for (y, phase) in [
+        (1200, TouchPhase::Down),
+        (1000, TouchPhase::Move),
+        (760, TouchPhase::Move),
+        (760, TouchPhase::Up),
+    ] {
+        app.handle_event(
+            InputEvent::Touch { x: 60, y, phase },
+            &db,
+            &mut display,
+            &mut sys,
+        )
+        .unwrap();
+    }
+    assert!(app.system_status.frontlight_brightness > start_b);
+    assert_eq!(app.reader.as_ref().unwrap().current_page, 0);
+
+    // 2. Swipe UP on right edge (x = 1380) -> increases Warmth without turning page
+    for (y, phase) in [
+        (1200, TouchPhase::Down),
+        (950, TouchPhase::Move),
+        (650, TouchPhase::Move),
+        (650, TouchPhase::Up),
+    ] {
+        app.handle_event(
+            InputEvent::Touch { x: 1380, y, phase },
+            &db,
+            &mut display,
+            &mut sys,
+        )
+        .unwrap();
+    }
+    assert!(app.system_status.frontlight_warmth > start_w);
+    assert_eq!(app.reader.as_ref().unwrap().current_page, 0);
+
+    // 3. Normal quick tap on right edge STILL turns forward to page 1!
+    app.render_and_flush(&mut display).unwrap();
+    app.handle_event(
+        InputEvent::Touch {
+            x: 1380,
+            y: 900,
+            phase: TouchPhase::Down,
+        },
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    app.handle_event(
+        InputEvent::Touch {
+            x: 1380,
+            y: 900,
+            phase: TouchPhase::Up,
+        },
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    assert_eq!(app.reader.as_ref().unwrap().current_page, 1);
+}
