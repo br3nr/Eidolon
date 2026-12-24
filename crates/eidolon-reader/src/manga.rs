@@ -277,9 +277,9 @@ pub fn process_manga_image(
         }
     };
 
-    // 2. Optional white-margin auto-crop
+    // 2. Optional white-margin auto-crop (takes ownership to avoid 2.7 MB clone when uncropped)
     if opts.auto_crop {
-        gray = auto_crop_margins(&gray, 240);
+        gray = auto_crop_margins(gray, 240);
     }
 
     // 3. Aspect-preserving fit onto exact target resolution (fast-path skip resize if exact match!)
@@ -344,10 +344,10 @@ fn build_gamma_lut(gamma: f32) -> [u8; 256] {
     lut
 }
 
-fn auto_crop_margins(img: &GrayImage, white_threshold: u8) -> GrayImage {
+fn auto_crop_margins(img: GrayImage, white_threshold: u8) -> GrayImage {
     let (w, h) = img.dimensions();
     if w < 16 || h < 16 {
-        return img.clone();
+        return img;
     }
     let raw = img.as_raw();
     let stride = w as usize;
@@ -398,9 +398,9 @@ fn auto_crop_margins(img: &GrayImage, white_threshold: u8) -> GrayImage {
     let ch = (y1 - y0).max(1);
 
     if (x0 == 0 && y0 == 0 && x1 == w && y1 == h) || cw < w / 5 || ch < h / 5 {
-        return img.clone();
+        return img;
     }
-    image::imageops::crop_imm(img, x0, y0, cw, ch).to_image()
+    image::imageops::crop_imm(&img, x0, y0, cw, ch).to_image()
 }
 
 fn probe_is_spread(bytes: &[u8]) -> bool {

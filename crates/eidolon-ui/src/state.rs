@@ -519,8 +519,12 @@ impl EidolonApp {
     }
 
     pub fn thumbnail_for(&mut self, book: &BookRecord) -> Option<&RawThumbnail> {
+        const MAX_CACHED_THUMBS: usize = 96;
         let path = book.thumb_path.as_ref()?.clone();
         if !self.thumb_cache.contains_key(&path) {
+            if self.thumb_cache.len() >= MAX_CACHED_THUMBS {
+                self.thumb_cache.clear();
+            }
             let loaded = load_thumbnail(&path).ok();
             self.thumb_cache.insert(path.clone(), loaded);
         }

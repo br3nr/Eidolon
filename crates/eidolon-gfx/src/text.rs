@@ -214,9 +214,13 @@ impl FontAtlas {
         size_px: f32,
         ch: char,
     ) -> &CachedGlyph {
+        const MAX_CACHED_GLYPHS: usize = 4096;
         let size_key = (size_px.round().clamp(8.0, 240.0)) as u16;
         let key = (family, weight, size_key, ch);
         if !self.cache.contains_key(&key) {
+            if self.cache.len() >= MAX_CACHED_GLYPHS {
+                self.cache.clear();
+            }
             let (metrics, bitmap) = self.font(family, weight).rasterize(ch, f32::from(size_key));
             self.cache.insert(key, CachedGlyph { metrics, bitmap });
         }
@@ -254,11 +258,10 @@ impl FontAtlas {
         gray: u8,
         align: TextAlign,
     ) -> i32 {
-        let total_w = self.measure_width_ex(text, family, weight, size_px);
         let start_x = match align {
             TextAlign::Left => x,
-            TextAlign::Center => x - total_w / 2,
-            TextAlign::Right => x - total_w,
+            TextAlign::Center => x - self.measure_width_ex(text, family, weight, size_px) / 2,
+            TextAlign::Right => x - self.measure_width_ex(text, family, weight, size_px),
         };
         let ascent = self
             .font(family, weight)
@@ -267,25 +270,58 @@ impl FontAtlas {
             .unwrap_or(size_px * 0.8);
         let baseline_y = top_y as f32 + ascent;
 
-        let mut pen_x = start_x as f32;
-        for ch in text.chars() {
-            let g = self.glyph(family, weight, size_px, ch).clone();
-            let gx = (pen_x + g.metrics.xmin as f32).round() as i32;
-            let gy =
-                (baseline_y - g.metrics.ymin as f32 - g.metrics.height as f32).round() as i32;
+        let cw = canvas.width() as i32;
+        let ch = canvas.height() as i32;
+        let stride = canvas.width() as usize;
+        let dst = canvas.pixels_mut();
+        let fg = u32::from(gray);
 
-            for row in 0..g.metrics.height {
-                let row_off = row * g.metrics.width;
-                for col in 0..g.metrics.width {
-                    let alpha = g.bitmap[row_off + col];
-                    if alpha > 8 {
-                        canvas.blend_pixel(gx + col as i32, gy + row as i32, gray, alpha);
+        let mut pen_x = start_x as f32;
+        for ch_val in text.chars() {
+            let g = self.glyph(family, weight, size_px, ch_val);
+            let gw = g.metrics.width as i32;
+            let gh = g.metrics.height as i32;
+            let adv = g.metrics.advance_width;
+
+            if gw > 0 && gh > 0 {
+                let gx = (pen_x + g.metrics.xmin as f32).round() as i32;
+                let gy = (baseline_y - g.metrics.ymin as f32 - gh as f32).round() as i32;
+
+                // Clip glyph bounding box once instead of per-pixel bounds checks.
+                let x0 = gx.max(0);
+                let y0 = gy.max(0);
+                let x1 = (gx + gw).min(cw);
+                let y1 = (gy + gh).min(ch);
+
+                if x0 < x1 && y0 < y1 {
+                    let src_x0 = (x0 - gx) as usize;
+                    let src_y0 = (y0 - gy) as usize;
+                    let copy_w = (x1 - x0) as usize;
+                    let src_w = gw as usize;
+                    let bitmap = g.bitmap.as_slice();
+
+                    for row in 0..(y1 - y0) as usize {
+                        let s_off = (src_y0 + row) * src_w + src_x0;
+                        let d_off = (y0 as usize + row) * stride + (x0 as usize);
+                        let s_row = &bitmap[s_off..s_off + copy_w];
+                        let d_row = &mut dst[d_off..d_off + copy_w];
+                        for (d_px, &alpha) in d_row.iter_mut().zip(s_row.iter()) {
+                            if alpha == 255 {
+                                *d_px = gray;
+                            } else if alpha > 8 {
+                                let a = u32::from(alpha);
+                                let bg = u32::from(*d_px);
+                                // Exact rounded division by 255 without hardware udiv:
+                                let v = fg * a + bg * (255 - a) + 128;
+                                *d_px = ((v + (v >> 8)) >> 8) as u8;
+                            }
+                        }
                     }
                 }
             }
-            pen_x += g.metrics.advance_width;
+            pen_x += adv;
         }
-        total_w
+        (pen_x - start_x as f32).ceil() as i32
     }
 
     #[allow(clippy::too_many_arguments)]

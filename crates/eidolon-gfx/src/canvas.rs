@@ -288,7 +288,13 @@ impl Canvas {
 
     /// Copy a packed 8-bit grayscale bitmap (`src_w * src_h`) into the canvas at `(dst_x, dst_y)`.
     pub fn blit_gray8(&mut self, dst_x: i32, dst_y: i32, src_w: u32, src_h: u32, src: &[u8]) {
-        if src_w == 0 || src_h == 0 || src.len() < (src_w as usize) * (src_h as usize) {
+        let need = (src_w as usize) * (src_h as usize);
+        if src_w == 0 || src_h == 0 || src.len() < need {
+            return;
+        }
+        // Single-memcpy fast path for full-screen Reader page blits (zero row-loop overhead).
+        if dst_x == 0 && dst_y == 0 && src_w == self.width && src_h == self.height {
+            self.pixels.copy_from_slice(&src[..need]);
             return;
         }
         let dst_rect = Rect::new(dst_x, dst_y, src_w, src_h);

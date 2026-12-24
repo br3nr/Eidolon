@@ -28,8 +28,11 @@ pub fn render_app(app: &mut EidolonApp, mode: RefreshMode) {
     let w = app.canvas.width() as i32;
     let h = app.canvas.height() as i32;
 
-    app.canvas
-        .fill_rect(Rect::new(0, 0, w as u32, h as u32), theme::PAPER);
+    // Skip redundant 2.76 MB paper fill when Reader immediately blits a full-screen page.
+    if !(app.screen == Screen::Reader && app.reader_page.is_some()) {
+        app.canvas
+            .fill_rect(Rect::new(0, 0, w as u32, h as u32), theme::PAPER);
+    }
 
     match app.screen {
         Screen::Reader => draw_reader_screen(app),
