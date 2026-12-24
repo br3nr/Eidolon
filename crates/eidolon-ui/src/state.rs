@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -178,6 +179,11 @@ pub struct StrokeSegment {
     pub erase: bool,
 }
 
+struct DownloadOutcome {
+    title: String,
+    result: std::result::Result<PathBuf, String>,
+}
+
 pub struct EidolonApp {
     pub screen: Screen,
     pub view_mode: LibraryViewMode,
@@ -231,6 +237,8 @@ pub struct EidolonApp {
     pub catalog_query: String,
     pub catalog_items: Vec<CatalogItem>,
     pub addons_status: String,
+    pub downloading_title: Option<String>,
+    pending_download_rx: Option<Receiver<DownloadOutcome>>,
     active_stroke_buf: Vec<StrokePoint>,
     active_stroke_tool: PenTool,
     active_stroke_bounds: Option<Rect>,
@@ -320,6 +328,8 @@ impl EidolonApp {
             catalog_query: String::new(),
             catalog_items: Vec::new(),
             addons_status: "Edit /mnt/onboard/.adds/eidolon/addons.json to add OPDS or manifest.json URLs.".to_string(),
+            downloading_title: None,
+            pending_download_rx: None,
             active_stroke_buf: Vec::new(),
             active_stroke_tool: PenTool::MediumPen,
             active_stroke_bounds: None,
@@ -550,6 +560,50 @@ impl EidolonApp {
     /// True while a finger or stylus stroke is currently held down on a drawing surface.
     pub fn is_drawing_active(&self) -> bool {
         self.last_pen_pos.is_some()
+    }
+
+    /// Poll completed background tasks (such as async Catalog book downloads),
+    /// auto-indexing any newly arrived file into `db`. Returns `true` if UI state changed.
+    pub fn poll_background_tasks(&mut self, db: &LibraryDb) -> bool {
+        let Some(ref rx) = self.pending_download_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.pending_download_rx = None;
+                self.downloading_title = None;
+                match outcome.result {
+                    Ok(saved) => {
+                        let _ = eidolon_library::scan_directory(
+                            &self.addons_download_dir,
+                            &self.addons_thumb_dir,
+                            db,
+                        );
+                        let _ = self.reload_books(db);
+                        self.addons_status = format!(
+                            "Saved & indexed: {}",
+                            saved.file_name().unwrap_or_default().to_string_lossy()
+                        );
+                    }
+                    Err(err) => {
+                        self.addons_status = format!("Download failed ({}): {err}", outcome.title);
+                    }
+                }
+                self.force_redraw(RefreshMode::PartialGray);
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.pending_download_rx = None;
+                let title = self
+                    .downloading_title
+                    .take()
+                    .unwrap_or_else(|| "item".to_string());
+                self.addons_status = format!("Download interrupted ({title})");
+                self.force_redraw(RefreshMode::PartialGray);
+                true
+            }
+        }
     }
 
     /// Render the current UI into the canvas and flush dirty regions to `display`.
@@ -1643,22 +1697,25 @@ impl EidolonApp {
             }
             Action::AddonsDownloadItem(idx) => {
                 if let Some(item) = self.catalog_items.get(idx).cloned() {
-                    if let Some(ref url) = item.download_url {
-                        match download_asset(url, &item.title, &item.format, &self.addons_download_dir) {
-                            Ok(saved) => {
-                                let _ = eidolon_library::scan_directory(
-                                    &self.addons_download_dir,
-                                    &self.addons_thumb_dir,
-                                    db,
-                                );
-                                let _ = self.reload_books(db);
-                                self.addons_status =
-                                    format!("Saved & indexed: {}", saved.file_name().unwrap_or_default().to_string_lossy());
-                            }
-                            Err(err) => {
-                                self.addons_status = format!("Download failed: {err}");
-                            }
-                        }
+                    if let Some(ref active) = self.downloading_title {
+                        self.addons_status =
+                            format!("Already downloading '{active}' — please wait…");
+                        self.force_redraw(RefreshMode::PartialGray);
+                        return Ok(AppSignal::Continue);
+                    }
+                    if let Some(url) = item.download_url.clone() {
+                        let title = item.title.clone();
+                        let format = item.format.clone();
+                        let dest_dir = self.addons_download_dir.clone();
+                        let (tx, rx) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            let res = download_asset(&url, &title, &format, &dest_dir)
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(DownloadOutcome { title, result: res });
+                        });
+                        self.pending_download_rx = Some(rx);
+                        self.downloading_title = Some(item.title.clone());
+                        self.addons_status = format!("Downloading '{}'…", item.title);
                     } else {
                         self.addons_status = format!("No direct download URL for '{}'", item.title);
                     }

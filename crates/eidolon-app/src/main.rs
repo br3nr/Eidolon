@@ -146,6 +146,11 @@ fn run_kobo(args: &[String]) -> Result<i32> {
             let _ = app.render_and_flush(&mut display);
         }
 
+        if app.poll_background_tasks(&db) {
+            last_activity = Instant::now();
+            let _ = app.render_and_flush(&mut display);
+        }
+
         while let Ok(wev) = wifi_rx.try_recv() {
             last_activity = Instant::now();
             match wev {
@@ -260,9 +265,10 @@ fn run_kobo(args: &[String]) -> Result<i32> {
                     }
                 }
             }
-            // Battery hygiene: auto-disable idle Wi-Fi after 5 minutes when not browsing Catalogs or running Wi-Fi Drop.
+            // Battery hygiene: auto-disable idle Wi-Fi after 5 minutes when not browsing Catalogs, downloading, or running Wi-Fi Drop.
             if app.system_status.wifi_enabled
                 && wifi_srv.is_none()
+                && app.downloading_title.is_none()
                 && app.screen != Screen::Addons
                 && last_activity.elapsed() >= Duration::from_secs(5 * 60)
             {
@@ -272,6 +278,7 @@ fn run_kobo(args: &[String]) -> Result<i32> {
             }
             if app.settings.auto_sleep_mins > 0
                 && wifi_srv.is_none()
+                && app.downloading_title.is_none()
                 && app.screen != Screen::Sleep
                 && last_activity.elapsed()
                     >= Duration::from_secs(u64::from(app.settings.auto_sleep_mins) * 60)

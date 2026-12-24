@@ -27,6 +27,14 @@ fn http_agent() -> ureq::Agent {
         .build()
 }
 
+fn http_download_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(60))
+        .user_agent("Eidolon/0.1 (Kobo Sage)")
+        .build()
+}
+
 /// Fetch a provider's catalog (supports both OPDS 1.2 Atom XML and Eidolon's
 /// Stremio-style `manifest.json` HTTP JSON protocol).
 pub fn fetch_provider_catalog(provider: &AddonProvider) -> Result<CatalogBrowseResult> {
@@ -256,6 +264,11 @@ fn fetch_manifest_catalog(
 }
 
 /// Stream a book or manga archive (`EPUB`, `CBZ`, `PDF`) from `url` into `dest_dir`.
+///
+/// Supports HTTP `202 Accepted` connector polling (honoring `Location` and `Retry-After`
+/// headers) so remote Stremio-style connectors that pack or fetch a single volume on
+/// demand work seamlessly. Writes to a `.part` file first and renames atomically so an
+/// interrupted download never leaves a corrupt file in the library.
 pub fn download_asset(url: &str, title: &str, format: &str, dest_dir: &Path) -> Result<PathBuf> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         bail!("unsupported download scheme (only http/https allowed): {url}");
@@ -274,16 +287,58 @@ pub fn download_asset(url: &str, title: &str, format: &str, dest_dir: &Path) -> 
         .take(64)
         .collect();
     let filename = format!("{}.{ext}", if stem.is_empty() { "download" } else { &stem });
-    let dest_path = dest_dir.join(filename);
+    let dest_path = dest_dir.join(&filename);
+    let part_path = dest_dir.join(format!("{filename}.part"));
 
-    let agent = http_agent();
-    let resp = agent
-        .get(url)
-        .call()
-        .with_context(|| format!("failed to download {url}"))?;
+    let agent = http_download_agent();
+    let mut current_url = url.to_string();
+    const MAX_ACCEPTED_RETRIES: usize = 20;
+
+    let resp = {
+        let mut ready_resp = None;
+        for attempt in 0..=MAX_ACCEPTED_RETRIES {
+            let r = agent
+                .get(&current_url)
+                .call()
+                .with_context(|| format!("failed to download {current_url}"))?;
+            if r.status() == 202 {
+                if attempt == MAX_ACCEPTED_RETRIES {
+                    bail!("connector is still preparing file (202 Accepted timeout)");
+                }
+                if let Some(loc) = r.header("Location") {
+                    let resolved = resolve_url(&current_url, loc);
+                    if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                        current_url = resolved;
+                    }
+                }
+                let wait = r
+                    .header("Retry-After")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(|secs| Duration::from_secs(secs.min(10)))
+                    .unwrap_or(Duration::from_millis(1500));
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+                continue;
+            }
+            ready_resp = Some(r);
+            break;
+        }
+        ready_resp.expect("loop either breaks with response or bails")
+    };
+
     let mut reader = resp.into_reader();
-    let mut out = File::create(&dest_path)?;
-    io::copy(&mut reader, &mut out)?;
+    let write_res = (|| -> Result<()> {
+        let mut out = File::create(&part_path)?;
+        io::copy(&mut reader, &mut out)?;
+        out.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+    fs::rename(&part_path, &dest_path)?;
     Ok(dest_path)
 }
 
@@ -352,6 +407,50 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("eidolon_dl_{}", std::process::id()));
         let saved = download_asset(dl_url, &browse.items[0].title, "CBZ", &tmp).unwrap();
         assert_eq!(fs::read(&saved).unwrap(), b"PK\x03\x04DEMO_CBZ");
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn download_asset_polls_202_accepted_until_ready() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for attempt in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let resp = if attempt < 2 {
+                    "HTTP/1.1 202 Accepted\r\nRetry-After: 0\r\nLocation: /ready/vol01.cbz\r\nContent-Length: 9\r\nConnection: close\r\n\r\npreparing".to_string()
+                } else {
+                    assert_eq!(path, "/ready/vol01.cbz");
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\nPK\x03\x04VOL_01".to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("eidolon_202_{}", std::process::id()));
+        let saved = download_asset(
+            &format!("http://{addr}/prepare/vol01.cbz"),
+            "Vol 01",
+            "CBZ",
+            &tmp,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&saved).unwrap(), b"PK\x03\x04VOL_01");
+        assert!(!tmp.join("Vol_01.cbz.part").exists());
 
         let _ = fs::remove_dir_all(&tmp);
         let _ = server.join();
