@@ -545,3 +545,143 @@ fn edge_swipes_adjust_brightness_and_warmth_without_turning_pages() {
     .unwrap();
     assert_eq!(app.reader.as_ref().unwrap().current_page, 1);
 }
+
+#[test]
+fn notes_palm_rejection_and_undo_redo_stack_work() {
+    let (mut app, db, mut display, mut sys) = setup();
+    app.render_and_flush(&mut display).unwrap();
+
+    app.apply_action(Action::SwitchScreen(Screen::Notes), &db, &mut display, &mut sys)
+        .unwrap();
+    app.render_and_flush(&mut display).unwrap();
+
+    // 1. Draw one stroke with the MPP stylus
+    for (x, y, phase) in [
+        (400, 600, TouchPhase::Down),
+        (520, 640, TouchPhase::Move),
+        (640, 620, TouchPhase::Up),
+    ] {
+        app.handle_event(
+            InputEvent::Stylus(StylusEvent {
+                x,
+                y,
+                pressure: 2200,
+                side_button: false,
+                eraser: false,
+                phase,
+            }),
+            &db,
+            &mut display,
+            &mut sys,
+        )
+        .unwrap();
+    }
+    assert_eq!(app.active_note_strokes.len(), 1);
+
+    // 2. Immediate stray palm touch inside the paper canvas must be rejected
+    for (x, y, phase) in [
+        (700, 900, TouchPhase::Down),
+        (760, 930, TouchPhase::Move),
+        (800, 950, TouchPhase::Up),
+    ] {
+        app.handle_event(
+            InputEvent::Touch { x, y, phase },
+            &db,
+            &mut display,
+            &mut sys,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        app.active_note_strokes.len(),
+        1,
+        "stray palm contact right after stylus input must be ignored"
+    );
+
+    // 3. Undo pushes stroke to redo stack, Redo restores it to DB & canvas
+    app.apply_action(Action::NotesUndo, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.active_note_strokes.len(), 0);
+    assert_eq!(app.notes_redo_stack.len(), 1);
+
+    app.apply_action(Action::NotesRedo, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.active_note_strokes.len(), 1);
+    assert_eq!(app.notes_redo_stack.len(), 0);
+    let nb_id = app.active_notebook().unwrap().id;
+    assert_eq!(app.notes_db.load_strokes(nb_id, 0).unwrap().len(), 1);
+}
+
+#[test]
+fn night_mode_and_horizontal_swipe_page_turns_work() {
+    let (mut app, db, mut display, mut sys) = setup();
+    app.render_and_flush(&mut display).unwrap();
+
+    // Open EPUB on page 0
+    app.apply_action(Action::StartReading(0), &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::JumpToPage(0), &db, &mut display, &mut sys)
+        .unwrap();
+    app.render_and_flush(&mut display).unwrap();
+
+    // Toggle Night Mode -> FullClear redraw and dark paper background (pixel at 0,0 is near black)
+    app.apply_action(Action::ToggleNightMode, &db, &mut display, &mut sys)
+        .unwrap();
+    assert!(app.settings.night_mode);
+    let report = app.render_and_flush(&mut display).unwrap().unwrap();
+    assert_eq!(report.mode, RefreshMode::FullClear);
+    assert!(
+        app.canvas.pixels()[0] < 32,
+        "night mode should invert white paper to black ink background"
+    );
+
+    // Horizontal swipe left -> NextPage in LTR EPUB
+    app.handle_event(
+        InputEvent::Touch {
+            x: 900,
+            y: 900,
+            phase: TouchPhase::Down,
+        },
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    app.handle_event(
+        InputEvent::Touch {
+            x: 650,
+            y: 910,
+            phase: TouchPhase::Up,
+        },
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    assert_eq!(app.reader.as_ref().unwrap().current_page, 1);
+
+    // Horizontal swipe right -> PrevPage back to 0
+    app.handle_event(
+        InputEvent::Touch {
+            x: 500,
+            y: 900,
+            phase: TouchPhase::Down,
+        },
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    app.handle_event(
+        InputEvent::Touch {
+            x: 780,
+            y: 915,
+            phase: TouchPhase::Up,
+        },
+        &db,
+        &mut display,
+        &mut sys,
+    )
+    .unwrap();
+    assert_eq!(app.reader.as_ref().unwrap().current_page, 0);
+}

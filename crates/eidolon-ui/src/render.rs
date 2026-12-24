@@ -1101,7 +1101,7 @@ fn draw_notes_studio(app: &mut EidolonApp) {
         .active_notebook()
         .map(|n| n.title.clone())
         .unwrap_or_else(|| "Daily Notes".to_string());
-    let title_r = Rect::new(MARGIN_X + 68, bar_y, 260, bar_h);
+    let title_r = Rect::new(MARGIN_X + 68, bar_y, 210, bar_h);
     app.atlas.draw_text_ellipsis_ex(
         &mut app.canvas,
         &nb_title,
@@ -1120,49 +1120,50 @@ fn draw_notes_studio(app: &mut EidolonApp) {
 
     // Subtle page & notebook controls
     let total_pages = app.active_notebook().map(|n| n.page_count).unwrap_or(1);
-    let mut px = title_r.right() + 12;
+    let mut px = title_r.right() + 10;
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(px, bar_y + 6, 48, 44),
+        Rect::new(px, bar_y + 6, 44, 44),
         "‹",
         ButtonStyle::Hairline,
         24.0,
         Action::NotesPrevPage,
     );
-    px += 54;
+    px += 50;
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(px, bar_y + 6, 48, 44),
+        Rect::new(px, bar_y + 6, 44, 44),
         "›",
         ButtonStyle::Hairline,
         24.0,
         Action::NotesNextPage,
     );
-    px += 54;
+    px += 50;
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(px, bar_y + 6, 68, 44),
+        Rect::new(px, bar_y + 6, 64, 44),
         &format!("+/{total_pages}"),
         ButtonStyle::Hairline,
         19.0,
         Action::NotesAddPage,
     );
 
-    // Right: quiet ink tool markers + template + Undo / Clear / SVG
-    let svg_r = Rect::new(w - MARGIN_X - 74, bar_y + 6, 74, 44);
-    let clr_r = Rect::new(svg_r.x - 8 - 78, bar_y + 6, 78, 44);
-    let undo_r = Rect::new(clr_r.x - 8 - 78, bar_y + 6, 78, 44);
+    // Right: quiet ink tool markers + template + Undo / Redo / Clear / SVG
+    let svg_r = Rect::new(w - MARGIN_X - 68, bar_y + 6, 68, 44);
+    let clr_r = Rect::new(svg_r.x - 6 - 72, bar_y + 6, 72, 44);
+    let redo_r = Rect::new(clr_r.x - 6 - 70, bar_y + 6, 70, 44);
+    let undo_r = Rect::new(redo_r.x - 6 - 70, bar_y + 6, 70, 44);
     let tmpl = app
         .active_notebook()
         .map(|n| n.template)
         .unwrap_or(PageTemplate::Grid);
-    let tmpl_r = Rect::new(undo_r.x - 12 - 102, bar_y + 6, 102, 44);
+    let tmpl_r = Rect::new(undo_r.x - 10 - 94, bar_y + 6, 94, 44);
 
     ui::button(
         &mut app.canvas,
@@ -1181,8 +1182,22 @@ fn draw_notes_studio(app: &mut EidolonApp) {
         undo_r,
         "Undo",
         ButtonStyle::Hairline,
-        20.0,
+        19.0,
         Action::NotesUndo,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        redo_r,
+        "Redo",
+        if app.notes_redo_stack.is_empty() {
+            ButtonStyle::Tinted
+        } else {
+            ButtonStyle::Hairline
+        },
+        19.0,
+        Action::NotesRedo,
     );
     ui::button(
         &mut app.canvas,
@@ -1191,7 +1206,7 @@ fn draw_notes_studio(app: &mut EidolonApp) {
         clr_r,
         "Clear",
         ButtonStyle::Hairline,
-        20.0,
+        19.0,
         Action::NotesClearPage,
     );
     ui::button(
@@ -1201,13 +1216,13 @@ fn draw_notes_studio(app: &mut EidolonApp) {
         svg_r,
         "SVG",
         ButtonStyle::Hairline,
-        20.0,
+        19.0,
         Action::NotesExportSvg,
     );
 
-    let mut tx = tmpl_r.x - 18;
+    let mut tx = tmpl_r.x - 14;
     for tool in PenTool::ALL.into_iter().rev() {
-        let tw = 88;
+        let tw = 80;
         tx -= tw;
         ui::marker_item(
             &mut app.canvas,
@@ -1216,7 +1231,7 @@ fn draw_notes_studio(app: &mut EidolonApp) {
             Rect::new(tx, bar_y + 4, tw as u32, 48),
             tool.label(),
             app.active_pen_tool == tool,
-            21.0,
+            20.0,
             Action::NotesSelectTool(tool),
         );
     }

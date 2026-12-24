@@ -127,6 +127,7 @@ pub enum Action {
     NotesNextPage,
     NotesAddPage,
     NotesUndo,
+    NotesRedo,
     NotesClearPage,
     NotesExportSvg,
     AddonsBrowseProvider(usize),
@@ -228,6 +229,7 @@ pub struct EidolonApp {
     pub active_note_page: u32,
     pub active_pen_tool: PenTool,
     pub active_note_strokes: Vec<VectorStroke>,
+    pub notes_redo_stack: Vec<VectorStroke>,
     pub notes_status: String,
     pub addons_registry: AddonRegistry,
     pub addons_download_dir: PathBuf,
@@ -243,6 +245,7 @@ pub struct EidolonApp {
     active_stroke_tool: PenTool,
     active_stroke_bounds: Option<Rect>,
     last_pen_pos: Option<(i32, i32)>,
+    last_stylus_at: Option<Instant>,
     last_ink_flush: Instant,
     edge_swipe: Option<EdgeSwipeState>,
     touch_down_pos: Option<(i32, i32)>,
@@ -319,6 +322,7 @@ impl EidolonApp {
             active_note_page: 0,
             active_pen_tool: PenTool::MediumPen,
             active_note_strokes,
+            notes_redo_stack: Vec::new(),
             notes_status: "MPP 2.0 A2 direct ink active — strokes auto-save to SQLite".to_string(),
             addons_registry: AddonRegistry::default(),
             addons_download_dir: PathBuf::from("out/downloads"),
@@ -334,6 +338,7 @@ impl EidolonApp {
             active_stroke_tool: PenTool::MediumPen,
             active_stroke_bounds: None,
             last_pen_pos: None,
+            last_stylus_at: None,
             last_ink_flush: Instant::now(),
             edge_swipe: None,
             touch_down_pos: None,
@@ -374,6 +379,7 @@ impl EidolonApp {
     }
 
     fn reload_active_note_strokes(&mut self) -> Result<()> {
+        self.notes_redo_stack.clear();
         if let Some(nb) = self.notebooks.get(self.active_notebook_idx) {
             self.active_note_strokes = self.notes_db.load_strokes(nb.id, self.active_note_page)?;
         } else {
@@ -655,6 +661,7 @@ impl EidolonApp {
                 self.last_event_text = format!("Button released: {btn:?}");
             }
             InputEvent::Stylus(st) => {
+                self.last_stylus_at = Some(Instant::now());
                 self.last_touch_pos = Some((st.x, st.y));
                 self.last_event_text = format!(
                     "Stylus {:?} ({}, {})  pressure {}",
@@ -676,6 +683,19 @@ impl EidolonApp {
                 }
             }
             InputEvent::Touch { x, y, phase } => {
+                // Palm rejection: ignore stray finger/palm contact on drawing/reading
+                // surfaces for 1.5s after active MPP 2.0 stylus input (toolbar buttons
+                // above the paper area stay tappable).
+                let palm_rejected = self
+                    .last_stylus_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+                if palm_rejected
+                    && self.overlay == Overlay::None
+                    && ((self.screen == Screen::Notes && self.sketch_rect.contains(x, y))
+                        || (self.screen == Screen::Reader && self.reader.is_some()))
+                {
+                    return Ok(AppSignal::Continue);
+                }
                 self.last_touch_pos = Some((x, y));
                 self.last_event_text = format!("Touch {:?} at ({x}, {y})", phase);
                 if self.overlay == Overlay::None
@@ -1009,6 +1029,7 @@ impl EidolonApp {
                             tool: self.active_stroke_tool,
                             points: pts,
                         });
+                        self.notes_redo_stack.clear();
                         // Partially refresh only the 40px status strip (zero flash on graph paper).
                         let footer_r = crate::render::draw_notes_footer(self);
                         self.canvas.mark_dirty(footer_r, RefreshMode::PartialGray);
@@ -1547,8 +1568,29 @@ impl EidolonApp {
             Action::NotesUndo => {
                 if let Some(nb_id) = self.active_notebook().map(|n| n.id) {
                     if self.notes_db.undo_last_stroke(nb_id, self.active_note_page)? {
-                        self.reload_active_note_strokes()?;
+                        if let Some(popped) = self.active_note_strokes.pop() {
+                            self.notes_redo_stack.push(popped);
+                        } else {
+                            self.active_note_strokes =
+                                self.notes_db.load_strokes(nb_id, self.active_note_page)?;
+                        }
                         self.notes_status = "Undid last stroke".to_string();
+                        self.force_redraw(RefreshMode::PartialGray);
+                    }
+                }
+            }
+            Action::NotesRedo => {
+                if let Some(nb_id) = self.active_notebook().map(|n| n.id) {
+                    if let Some(mut stroke) = self.notes_redo_stack.pop() {
+                        let id = self.notes_db.save_stroke(
+                            nb_id,
+                            self.active_note_page,
+                            stroke.tool,
+                            &stroke.points,
+                        )?;
+                        stroke.id = id;
+                        self.active_note_strokes.push(stroke);
+                        self.notes_status = "Redid stroke".to_string();
                         self.force_redraw(RefreshMode::PartialGray);
                     }
                 }
@@ -1557,6 +1599,7 @@ impl EidolonApp {
                 if let Some(nb_id) = self.active_notebook().map(|n| n.id) {
                     self.notes_db.clear_page(nb_id, self.active_note_page)?;
                     self.active_note_strokes.clear();
+                    self.notes_redo_stack.clear();
                     self.notes_status = "Cleared page".to_string();
                     self.force_redraw(RefreshMode::FullClear);
                 }
