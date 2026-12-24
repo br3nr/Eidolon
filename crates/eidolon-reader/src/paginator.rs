@@ -1,6 +1,8 @@
 //! Deterministic, ultra-fast EPUB/text pagination and fine-press serif book
 //! rasterization.
 
+use std::sync::Arc;
+
 use eidolon_gfx::{color, Canvas, FontAtlas, FontFamily, FontWeight, TextAlign};
 use eidolon_hal::Rect;
 
@@ -50,6 +52,13 @@ pub enum PageElement {
         x: i32,
         y: i32,
         height: u32,
+    },
+    Image {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        pixels: Arc<Vec<u8>>,
     },
     Rule {
         y: i32,
@@ -225,6 +234,26 @@ pub fn paginate_book(
                     }
                     cursor_y += (body_lh as f32 * 0.5) as i32;
                 }
+                TextBlock::Image {
+                    width: iw,
+                    height: ih,
+                    pixels,
+                } => {
+                    let img_h = *ih as i32;
+                    if cursor_y + img_h + 24 > max_y && !cur_elements.is_empty() {
+                        push_page(&mut cur_elements, &mut pages, &chapter.title);
+                        cursor_y = prefs.margin_top;
+                    }
+                    let ix = prefs.margin_x + ((text_w - (*iw as i32)) / 2).max(0);
+                    cur_elements.push(PageElement::Image {
+                        x: ix,
+                        y: cursor_y + 10,
+                        width: *iw,
+                        height: *ih,
+                        pixels: Arc::clone(pixels),
+                    });
+                    cursor_y += img_h + 36;
+                }
                 TextBlock::Separator => {
                     if cursor_y + 44 > max_y && !cur_elements.is_empty() {
                         push_page(&mut cur_elements, &mut pages, &chapter.title);
@@ -308,6 +337,15 @@ pub fn rasterize_text_page(
             }
             PageElement::QuoteBar { x, y, height } => {
                 canvas.fill_rect(Rect::new(*x, *y, 2, *height), color::DARK_GRAY);
+            }
+            PageElement::Image {
+                x,
+                y,
+                width: iw,
+                height: ih,
+                pixels,
+            } => {
+                canvas.blit_gray8(*x, *y, *iw, *ih, pixels);
             }
             PageElement::Rule { y } => {
                 let rule_w = 160u32;

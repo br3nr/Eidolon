@@ -531,4 +531,87 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn text_epub_renders_inline_chapter_images_alongside_prose() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let tmp = std::env::temp_dir().join(format!("eidolon_inline_img_{}.epub", std::process::id()));
+        {
+            let file = std::fs::File::create(&tmp).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><container version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/content.opf", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?><package><metadata><dc:title>Illustrated Novel</dc:title><dc:creator>Author</dc:creator></metadata>
+                <manifest>
+                  <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                  <item id="fig1" href="Images/map.png" media-type="image/png"/>
+                </manifest>
+                <spine><itemref idref="ch1"/></spine></package>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/Text/ch1.xhtml", opts).unwrap();
+            zip.write_all(
+                br#"<html><body><h1>Chapter One</h1><p>Before the map lies a long passage of prose explaining the northern frontier.</p><p><img src="../Images/map.png" alt="Map"/></p><p>After the illustration the journey resumes across the valley.</p></body></html>"#,
+            )
+            .unwrap();
+
+            let mut png_bytes = Vec::new();
+            let img = image::GrayImage::from_pixel(200, 120, image::Luma([16]));
+            image::DynamicImage::ImageLuma8(img)
+                .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+                .unwrap();
+
+            zip.start_file("OEBPS/Images/map.png", opts).unwrap();
+            zip.write_all(&png_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let book = BookRecord {
+            id: 3,
+            path: tmp.clone(),
+            title: "Illustrated Novel".to_string(),
+            author: "Author".to_string(),
+            format: BookFormat::Epub,
+            shelf: "books".to_string(),
+            file_size: 4096,
+            mtime: 0,
+            progress: 0.0,
+            current_page: 0,
+            total_pages: 0,
+            last_opened: 0,
+            thumb_path: None,
+        };
+
+        let mut atlas = FontAtlas::new();
+        let mut session = BookSession::open(
+            &book,
+            SAGE_WIDTH,
+            SAGE_HEIGHT,
+            ReaderPrefs::default(),
+            MangaOptions::default(),
+            &mut atlas,
+        )
+        .unwrap();
+        assert_eq!(session.kind, ReaderKind::Text);
+        let rendered = session.render_current_page(&mut atlas).unwrap();
+        // Verify the dark inline map illustration actually rendered onto the page
+        let dark_pixels = rendered.pixels.iter().filter(|&&p| p < 40).count();
+        assert!(
+            dark_pixels > 20_000,
+            "expected >20k dark pixels from inline 200x120 illustration + prose, got {dark_pixels}"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

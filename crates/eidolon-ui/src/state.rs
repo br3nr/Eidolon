@@ -84,6 +84,8 @@ pub enum Action {
     PrevPage,
     NextPage,
     OpenBook(usize),
+    BookMarkFinished(usize),
+    BookResetProgress(usize),
     StartReading(usize),
     CloseReader,
     ToggleReaderHud,
@@ -1214,6 +1216,21 @@ impl EidolonApp {
             Action::OpenBook(idx) => {
                 if idx < self.books.len() {
                     self.overlay = Overlay::BookDetail(idx);
+                    self.force_redraw(RefreshMode::PartialGray);
+                }
+            }
+            Action::BookMarkFinished(idx) => {
+                if let Some(book) = self.books.get(idx).cloned() {
+                    let total = book.total_pages.max(1);
+                    let _ = db.set_book_progress(book.id, total, total, 1.0);
+                    let _ = self.reload_books(db);
+                    self.force_redraw(RefreshMode::PartialGray);
+                }
+            }
+            Action::BookResetProgress(idx) => {
+                if let Some(book) = self.books.get(idx).cloned() {
+                    let _ = db.set_book_progress(book.id, 0, book.total_pages, 0.0);
+                    let _ = self.reload_books(db);
                     self.force_redraw(RefreshMode::PartialGray);
                 }
             }

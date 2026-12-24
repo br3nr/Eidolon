@@ -576,17 +576,40 @@ fn draw_pagination_footer(app: &mut EidolonApp, footer_y: i32) {
 
     let total = app.total_pages();
     let page_label = format!("{}  /  {}", app.page + 1, total);
+    let label_y = if app.reading_stats.today_pages > 0 {
+        footer_y + 24
+    } else {
+        footer_y + 38
+    };
     app.atlas.draw_text_ex(
         &mut app.canvas,
         &page_label,
         w / 2,
-        footer_y + 38,
+        label_y,
         NUM,
         FontWeight::Regular,
         22.0,
         theme::SLATE,
         TextAlign::Center,
     );
+    if app.reading_stats.today_pages > 0 {
+        let mins = (app.reading_stats.today_secs / 60).max(1);
+        let colophon = format!(
+            "Today · {} min · {} p.",
+            mins, app.reading_stats.today_pages
+        );
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            &colophon,
+            w / 2,
+            footer_y + 56,
+            SERIF,
+            FontWeight::Italic,
+            19.0,
+            theme::GRAPHITE,
+            TextAlign::Center,
+        );
+    }
 }
 
 /// Calm double-hairline Controls vellum sheet.
@@ -925,21 +948,57 @@ fn draw_book_detail(app: &mut EidolonApp, idx: usize) {
         theme::GRAPHITE,
     );
 
+    let btn_y = modal.bottom() - 116;
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(modal.x + pad, modal.bottom() - 116, 260, 68),
+        Rect::new(modal.x + pad, btn_y, 232, 68),
         "Open Book",
         ButtonStyle::Ink,
         25.0,
         Action::StartReading(idx),
     );
+    if book.progress >= 0.99 {
+        ui::button(
+            &mut app.canvas,
+            &mut app.atlas,
+            &mut app.hits,
+            Rect::new(modal.x + pad + 248, btn_y, 224, 68),
+            "Mark Unread",
+            ButtonStyle::Hairline,
+            23.0,
+            Action::BookResetProgress(idx),
+        );
+    } else {
+        ui::button(
+            &mut app.canvas,
+            &mut app.atlas,
+            &mut app.hits,
+            Rect::new(modal.x + pad + 248, btn_y, 234, 68),
+            "Mark Finished",
+            ButtonStyle::Hairline,
+            23.0,
+            Action::BookMarkFinished(idx),
+        );
+        if book.progress > 0.0 {
+            ui::button(
+                &mut app.canvas,
+                &mut app.atlas,
+                &mut app.hits,
+                Rect::new(modal.x + pad + 498, btn_y, 136, 68),
+                "Reset",
+                ButtonStyle::Hairline,
+                22.0,
+                Action::BookResetProgress(idx),
+            );
+        }
+    }
     ui::button(
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(modal.right() - pad - 180, modal.bottom() - 116, 180, 68),
+        Rect::new(modal.right() - pad - 168, btn_y, 168, 68),
         "Close",
         ButtonStyle::Hairline,
         24.0,

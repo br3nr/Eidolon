@@ -269,6 +269,22 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Explicitly set a book's reading progress (e.g., Mark Finished or Reset Progress).
+    pub fn set_book_progress(
+        &self,
+        book_id: i64,
+        current_page: u32,
+        total_pages: u32,
+        progress: f32,
+    ) -> Result<()> {
+        let clamped = f64::from(progress).clamp(0.0, 1.0);
+        self.conn.execute(
+            "UPDATE books SET current_page = ?1, total_pages = ?2, progress = ?3 WHERE id = ?4",
+            params![current_page, total_pages, clamped, book_id],
+        )?;
+        Ok(())
+    }
+
     pub fn is_bookmarked(&self, book_id: i64, page: u32) -> Result<bool> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM bookmarks WHERE book_id = ?1 AND page = ?2",

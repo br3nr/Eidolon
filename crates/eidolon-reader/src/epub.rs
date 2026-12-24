@@ -6,8 +6,11 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use eidolon_gfx::floyd_steinberg_4bit;
+use image::imageops::FilterType;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use zip::ZipArchive;
@@ -18,6 +21,11 @@ pub enum TextBlock {
     Heading2(String),
     Paragraph(String),
     BlockQuote(String),
+    Image {
+        width: u32,
+        height: u32,
+        pixels: Arc<Vec<u8>>,
+    },
     Separator,
 }
 
@@ -173,6 +181,10 @@ pub fn load_epub(path: &Path) -> Result<ParsedTextBook> {
     let opf_xml = read_zip_string(&mut zip, &opf_path)?;
     let opf = parse_opf_full(&opf_xml);
 
+    const MAX_INLINE_IMAGES: usize = 64;
+    let mut inline_img_count = 0usize;
+    let mut img_cache: HashMap<String, Option<(u32, u32, Arc<Vec<u8>>)>> = HashMap::new();
+
     let mut chapters = Vec::new();
     for (idx, idref) in opf.spine.iter().enumerate() {
         let Some(href) = opf.manifest.get(idref) else {
@@ -182,7 +194,29 @@ pub fn load_epub(path: &Path) -> Result<ParsedTextBook> {
         let Ok(xhtml) = read_zip_string(&mut zip, &entry_path) else {
             continue;
         };
-        let (detected_title, blocks) = parse_xhtml_blocks(&xhtml);
+        let page_dir = Path::new(&entry_path)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+
+        let (detected_title, blocks) = parse_xhtml_blocks_with_images(&xhtml, |rel_src| {
+            let resolved = join_zip_path(&page_dir, rel_src);
+            if !is_image_path(&resolved) {
+                return None;
+            }
+            if let Some(cached) = img_cache.get(&resolved) {
+                return cached.clone();
+            }
+            if inline_img_count >= MAX_INLINE_IMAGES {
+                return None;
+            }
+            let decoded = load_dithered_inline_image(&mut zip, &resolved);
+            if decoded.is_some() {
+                inline_img_count += 1;
+            }
+            img_cache.insert(resolved, decoded.clone());
+            decoded
+        });
         if blocks.is_empty() {
             continue;
         }
@@ -479,11 +513,22 @@ enum BlockMode {
 }
 
 fn parse_xhtml_blocks(xhtml: &str) -> (Option<String>, Vec<TextBlock>) {
+    parse_xhtml_blocks_with_images(xhtml, |_| None)
+}
+
+fn parse_xhtml_blocks_with_images<F>(
+    xhtml: &str,
+    mut load_img: F,
+) -> (Option<String>, Vec<TextBlock>)
+where
+    F: FnMut(&str) -> Option<(u32, u32, Arc<Vec<u8>>)>,
+{
     let mut reader = Reader::from_str(xhtml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
 
     let mut skip_depth = 0usize;
+    let mut svg_depth = 0usize;
     let mut in_title_tag = false;
     let mut doc_title: Option<String> = None;
     let mut mode = BlockMode::Normal;
@@ -514,13 +559,39 @@ fn parse_xhtml_blocks(xhtml: &str) -> (Option<String>, Vec<TextBlock>) {
         }
     };
 
+    let extract_src = |e: &quick_xml::events::BytesStart<'_>| -> Option<String> {
+        for attr in e.attributes().flatten() {
+            let key = local_name(attr.key.as_ref());
+            if key == b"src" || key == b"href" {
+                let val = String::from_utf8_lossy(&attr.value).trim().to_string();
+                if !val.is_empty() && !val.starts_with("data:") {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    };
+
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let tag = String::from_utf8_lossy(local_name(e.name().as_ref())).to_ascii_lowercase();
                 match tag.as_str() {
-                    "head" | "style" | "script" | "svg" => skip_depth += 1,
+                    "head" | "style" | "script" => skip_depth += 1,
+                    "svg" => svg_depth += 1,
                     "title" => in_title_tag = true,
+                    "img" | "image" if skip_depth == 0 => {
+                        if let Some(src) = extract_src(&e) {
+                            if let Some((width, height, pixels)) = load_img(&src) {
+                                flush(&mut current, mode, &mut blocks, &mut doc_title);
+                                blocks.push(TextBlock::Image {
+                                    width,
+                                    height,
+                                    pixels,
+                                });
+                            }
+                        }
+                    }
                     "h1" => {
                         flush(&mut current, mode, &mut blocks, &mut doc_title);
                         mode = BlockMode::H1;
@@ -546,13 +617,27 @@ fn parse_xhtml_blocks(xhtml: &str) -> (Option<String>, Vec<TextBlock>) {
                     blocks.push(TextBlock::Separator);
                 } else if tag == "br" {
                     current.push(' ');
+                } else if (tag == "img" || tag == "image") && skip_depth == 0 {
+                    if let Some(src) = extract_src(&e) {
+                        if let Some((width, height, pixels)) = load_img(&src) {
+                            flush(&mut current, mode, &mut blocks, &mut doc_title);
+                            blocks.push(TextBlock::Image {
+                                width,
+                                height,
+                                pixels,
+                            });
+                        }
+                    }
                 }
             }
             Ok(Event::End(e)) => {
                 let tag = String::from_utf8_lossy(local_name(e.name().as_ref())).to_ascii_lowercase();
                 match tag.as_str() {
-                    "head" | "style" | "script" | "svg" => {
+                    "head" | "style" | "script" => {
                         skip_depth = skip_depth.saturating_sub(1);
+                    }
+                    "svg" => {
+                        svg_depth = svg_depth.saturating_sub(1);
                     }
                     "title" => in_title_tag = false,
                     "h1" | "h2" | "h3" | "h4" | "blockquote" => {
@@ -572,7 +657,7 @@ fn parse_xhtml_blocks(xhtml: &str) -> (Option<String>, Vec<TextBlock>) {
                     if !s.is_empty() {
                         doc_title = Some(s.to_string());
                     }
-                } else if skip_depth == 0 {
+                } else if skip_depth == 0 && svg_depth == 0 {
                     current.push_str(&text);
                 }
             }
@@ -584,6 +669,42 @@ fn parse_xhtml_blocks(xhtml: &str) -> (Option<String>, Vec<TextBlock>) {
     flush(&mut current, mode, &mut blocks, &mut doc_title);
 
     (doc_title, blocks)
+}
+
+/// Decode, scale, and 4-bit Floyd-Steinberg dither an inline EPUB chapter illustration.
+fn load_dithered_inline_image(
+    zip: &mut ZipArchive<File>,
+    entry_path: &str,
+) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+    const MAX_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
+    const MAX_W: u32 = 1080;
+    const MAX_H: u32 = 1040;
+
+    let mut entry = zip.by_name(entry_path).ok()?;
+    if entry.size() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    entry.read_to_end(&mut bytes).ok()?;
+
+    let img = image::load_from_memory(&bytes).ok()?;
+    let (w, h) = (img.width(), img.height());
+    // Skip tiny spacer GIFs / decorative bullet icons.
+    if w < 32 || h < 32 {
+        return None;
+    }
+
+    let scale = (MAX_W as f32 / w as f32).min(MAX_H as f32 / h as f32).min(1.5);
+    let nw = ((w as f32 * scale).round() as u32).clamp(32, MAX_W);
+    let nh = ((h as f32 * scale).round() as u32).clamp(32, MAX_H);
+    let gray = if nw != w || nh != h {
+        img.resize_exact(nw, nh, FilterType::Triangle).to_luma8()
+    } else {
+        img.to_luma8()
+    };
+    let mut raw = gray.into_raw();
+    floyd_steinberg_4bit(&mut raw, nw as usize, nh as usize);
+    Some((nw, nh, Arc::new(raw)))
 }
 
 fn is_image_path(path: &str) -> bool {

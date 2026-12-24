@@ -685,3 +685,24 @@ fn night_mode_and_horizontal_swipe_page_turns_work() {
     .unwrap();
     assert_eq!(app.reader.as_ref().unwrap().current_page, 0);
 }
+
+#[test]
+fn book_detail_mark_finished_and_reset_progress_persist() {
+    let (mut app, db, mut display, mut sys) = setup();
+    app.render_and_flush(&mut display).unwrap();
+
+    app.apply_action(Action::OpenBook(0), &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.overlay, Overlay::BookDetail(0));
+
+    // Mark Finished -> progress = 1.0
+    app.apply_action(Action::BookMarkFinished(0), &db, &mut display, &mut sys)
+        .unwrap();
+    assert!((app.books[0].progress - 1.0).abs() < 0.001);
+
+    // Reset Progress -> progress = 0.0, current_page = 0
+    app.apply_action(Action::BookResetProgress(0), &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.books[0].progress, 0.0);
+    assert_eq!(app.books[0].current_page, 0);
+}
