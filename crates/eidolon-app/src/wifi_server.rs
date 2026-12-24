@@ -150,7 +150,7 @@ fn handle_connection(
             write_response(stream, 200, "text/html; charset=utf-8", html.as_bytes())
         }
         ("GET", "/status") => {
-            let body = format!(r#"{{"app":"eidolon","ready":true}}"#);
+            let body = r#"{"app":"eidolon","ready":true}"#;
             write_response(stream, 200, "application/json", body.as_bytes())
         }
         ("GET", "/addons") => {
@@ -235,7 +235,7 @@ fn handle_connection(
                 return write_response(stream, 403, "text/plain", b"Invalid PIN");
             }
             // Reject obviously truncated or huge payloads
-            if content_len < 64 || content_len > 48 * 1024 * 1024 {
+            if !(64..=48 * 1024 * 1024).contains(&content_len) {
                 return write_response(stream, 400, "text/plain", b"Invalid binary size");
             }
             // Verify ELF magic before touching disk so a bad upload never bricks Eidolon

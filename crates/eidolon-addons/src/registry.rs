@@ -80,8 +80,10 @@ impl AddonRegistry {
             reg.path = Some(path.to_path_buf());
             Ok(reg)
         } else {
-            let mut reg = Self::default();
-            reg.path = Some(path.to_path_buf());
+            let reg = Self {
+                path: Some(path.to_path_buf()),
+                ..Self::default()
+            };
             reg.save()?;
             Ok(reg)
         }

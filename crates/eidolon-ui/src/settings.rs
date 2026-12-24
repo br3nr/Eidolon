@@ -135,10 +135,12 @@ mod tests {
     #[test]
     fn settings_roundtrip_json() {
         let tmp = std::env::temp_dir().join(format!("eidolon_settings_{}.json", std::process::id()));
-        let mut s = UserSettings::default();
-        s.font_size = 42.0;
-        s.auto_sleep_mins = 15;
-        s.manga_atkinson = true;
+        let s = UserSettings {
+            font_size: 42.0,
+            auto_sleep_mins: 15,
+            manga_atkinson: true,
+            ..UserSettings::default()
+        };
         s.save(&tmp).unwrap();
 
         let loaded = UserSettings::load_or_default(&tmp);

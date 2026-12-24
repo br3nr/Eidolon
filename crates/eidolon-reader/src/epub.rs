@@ -165,6 +165,8 @@ pub fn extract_epub_image_spine(path: &Path) -> Result<Option<EpubImageVolume>> 
     Ok(None)
 }
 
+type DecodedInlineImage = (u32, u32, Arc<Vec<u8>>);
+
 /// Load and parse an `.epub` file into ordered chapters and text blocks.
 pub fn load_epub(path: &Path) -> Result<ParsedTextBook> {
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
@@ -183,7 +185,7 @@ pub fn load_epub(path: &Path) -> Result<ParsedTextBook> {
 
     const MAX_INLINE_IMAGES: usize = 64;
     let mut inline_img_count = 0usize;
-    let mut img_cache: HashMap<String, Option<(u32, u32, Arc<Vec<u8>>)>> = HashMap::new();
+    let mut img_cache: HashMap<String, Option<DecodedInlineImage>> = HashMap::new();
 
     let mut chapters = Vec::new();
     for (idx, idref) in opf.spine.iter().enumerate() {

@@ -38,11 +38,11 @@ pub fn floyd_steinberg_4bit(pixels: &mut [u8], width: usize, height: usize) {
         let row = &mut pixels[y * width..(y + 1) * width];
         next_err.fill(0);
 
-        for x in 0..width {
+        for (x, px) in row.iter_mut().enumerate() {
             let xi = x + 1;
-            let old = (i16::from(row[x]) + cur_err[xi]).clamp(0, 255) as u8;
+            let old = (i16::from(*px) + cur_err[xi]).clamp(0, 255) as u8;
             let new = QUANT_4BIT_LUT[old as usize];
-            row[x] = new;
+            *px = new;
             let err = i16::from(old) - i16::from(new);
             if err == 0 {
                 continue;
@@ -71,11 +71,11 @@ pub fn atkinson_1bit(pixels: &mut [u8], width: usize, height: usize) {
 
     for y in 0..height {
         let row = &mut pixels[y * width..(y + 1) * width];
-        for x in 0..width {
+        for (x, px) in row.iter_mut().enumerate() {
             let xi = x + 1;
-            let old = (i16::from(row[x]) + err0[xi]).clamp(0, 255);
+            let old = (i16::from(*px) + err0[xi]).clamp(0, 255);
             let new: u8 = if old >= 128 { 0xFF } else { 0x00 };
-            row[x] = new;
+            *px = new;
             let err = (old - i16::from(new)) / 8;
             if err == 0 {
                 continue;

@@ -508,6 +508,13 @@ impl LibraryDb {
     }
 }
 
+fn current_day_key() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,11 +579,4 @@ mod tests {
         assert_eq!(st.today_secs, 30 + 50 + 180);
         assert!((st.avg_secs_per_page - (260.0 / 3.0)).abs() < 0.1);
     }
-}
-
-fn current_day_key() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or(0)
 }

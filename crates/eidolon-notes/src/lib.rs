@@ -103,6 +103,7 @@ impl PageTemplate {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s.to_ascii_uppercase().as_str() {
             "RULED" => Self::Ruled,
@@ -529,7 +530,9 @@ fn encode_points(points: &[StrokePoint]) -> Vec<u8> {
 }
 
 fn decode_points(blob: &[u8]) -> Vec<StrokePoint> {
-    blob.chunks_exact(6)
+    blob.as_chunks::<6>()
+        .0
+        .iter()
         .map(|c| StrokePoint {
             x: i16::from_le_bytes([c[0], c[1]]),
             y: i16::from_le_bytes([c[2], c[3]]),

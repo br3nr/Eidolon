@@ -535,7 +535,7 @@ mod tests {
 
         // Create a landscape double-page spread (400x200) with dark right half and light left half
         let spread = GrayImage::from_fn(400, 200, |x, y| {
-            if x < 20 || x >= 380 || y < 20 || y >= 180 {
+            if !(20..380).contains(&x) || !(20..180).contains(&y) {
                 image::Luma([255])
             } else if x >= 200 {
                 image::Luma([40]) // Right page (comes FIRST in RTL manga!)

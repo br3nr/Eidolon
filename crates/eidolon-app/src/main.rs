@@ -188,7 +188,15 @@ fn run_kobo(args: &[String]) -> Result<i32> {
         };
         if let Some(ev) = input.poll_event(poll_wait)? {
             last_activity = Instant::now();
-            match app.handle_event(ev, &db, &mut display, &mut sys)? {
+            let sig = match app.handle_event(ev, &db, &mut display, &mut sys) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("[eidolon] recoverable input/action error: {err:#}");
+                    app.force_redraw(RefreshMode::PartialGray);
+                    AppSignal::Continue
+                }
+            };
+            match sig {
                 AppSignal::ExitToNickel => {
                     eprintln!("[eidolon] ExitToNickel requested, shutting down cleanly.");
                     if let Some(srv) = wifi_srv.take() {

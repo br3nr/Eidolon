@@ -706,3 +706,69 @@ fn book_detail_mark_finished_and_reset_progress_persist() {
     assert_eq!(app.books[0].progress, 0.0);
     assert_eq!(app.books[0].current_page, 0);
 }
+
+#[test]
+fn empty_library_out_of_bounds_actions_and_corrupt_epub_never_panic() {
+    let mut display = SimDisplay::default();
+    let input = SimInput::default();
+    let mut sys = SimSystem::default();
+    let db = LibraryDb::open_in_memory().unwrap(); // 0 books!
+
+    let mut app = EidolonApp::new(
+        display.device_info(),
+        sys.status(),
+        input.probe_summary(),
+        &db,
+    )
+    .unwrap();
+    assert_eq!(app.books.len(), 0);
+    assert_eq!(app.total_pages(), 1);
+    app.render_and_flush(&mut display).unwrap();
+
+    // Out-of-bounds book actions, pagination, and sleep on empty library must all be safe.
+    app.apply_action(Action::OpenBook(0), &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::StartReading(0), &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::BookMarkFinished(99), &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::NextPage, &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::PrevPage, &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::Sleep, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.screen, Screen::Sleep);
+    app.wake_from_sleep(&mut sys);
+    app.render_and_flush(&mut display).unwrap();
+
+    // Corrupt/truncated EPUB file on disk should fall back cleanly rather than panicking.
+    let bad_epub = std::env::temp_dir().join(format!("eidolon_corrupt_{}.epub", std::process::id()));
+    std::fs::write(&bad_epub, b"not a valid zip file at all").unwrap();
+    db.upsert_book(&eidolon_library::BookRecord {
+        id: 0,
+        path: bad_epub.clone(),
+        title: "Corrupt Book".to_string(),
+        author: "Unknown".to_string(),
+        format: eidolon_library::BookFormat::Epub,
+        shelf: "books".to_string(),
+        file_size: 27,
+        mtime: 0,
+        progress: 0.0,
+        current_page: 0,
+        total_pages: 0,
+        last_opened: 0,
+        thumb_path: None,
+    })
+    .unwrap();
+    app.reload_books(&db).unwrap();
+    app.apply_action(Action::StartReading(0), &db, &mut display, &mut sys)
+        .unwrap();
+    app.render_and_flush(&mut display).unwrap();
+    assert_eq!(app.screen, Screen::Reader);
+    // Out-of-bounds page jump clamps safely to last valid page.
+    app.apply_action(Action::JumpToPage(99_999), &db, &mut display, &mut sys)
+        .unwrap();
+    assert!(app.reader.as_ref().unwrap().current_page < app.reader.as_ref().unwrap().total_pages());
+    let _ = std::fs::remove_file(&bad_epub);
+}

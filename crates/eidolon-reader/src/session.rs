@@ -64,48 +64,89 @@ impl BookSession {
         manga_opts: MangaOptions,
         atlas: &mut FontAtlas,
     ) -> Result<Self> {
+        let open_error_book = |err: anyhow::Error, atlas: &mut FontAtlas| {
+            let raw = crate::epub::parse_markdown_like(
+                &book.title,
+                &book.author,
+                &format!(
+                    "# Unable to Open Book\n\n\
+                     Eidolon could not read `{}`.\n\n\
+                     > {err:#}\n\n\
+                     The file may be incomplete, corrupted, or DRM-encrypted. Try re-transferring it over USB or Wi-Fi Drop.",
+                    book.path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                ),
+            );
+            let paginated = paginate_book(&raw, width, height, prefs, atlas);
+            (
+                ReaderKind::Text,
+                SessionBackend::Text {
+                    raw,
+                    paginated,
+                    prefs,
+                },
+            )
+        };
+
         let (kind, backend) = match book.format {
             BookFormat::Cbz => {
-                let vol = if book.path.exists() {
-                    MangaVolume::open_cbz(&book.path, manga_opts)?
-                } else {
-                    MangaVolume::demo(&book.title, manga_opts)
-                };
-                (
-                    ReaderKind::Manga,
-                    SessionBackend::Manga {
-                        volume: Arc::new(vol),
-                    },
-                )
-            }
-            BookFormat::Epub => {
                 if book.path.exists() {
-                    if let Some(img_vol) = extract_epub_image_spine(&book.path)? {
-                        let mut opts = manga_opts;
-                        opts.rtl = img_vol.rtl;
-                        let vol = MangaVolume::open_epub_images(
-                            &book.path,
-                            img_vol.title,
-                            img_vol.entries,
-                            opts,
-                        )?;
-                        (
+                    match MangaVolume::open_cbz(&book.path, manga_opts) {
+                        Ok(vol) => (
                             ReaderKind::Manga,
                             SessionBackend::Manga {
                                 volume: Arc::new(vol),
                             },
-                        )
-                    } else {
-                        let raw = load_epub(&book.path)?;
-                        let paginated = paginate_book(&raw, width, height, prefs, atlas);
-                        (
-                            ReaderKind::Text,
-                            SessionBackend::Text {
-                                raw,
-                                paginated,
-                                prefs,
-                            },
-                        )
+                        ),
+                        Err(err) => open_error_book(err, atlas),
+                    }
+                } else {
+                    (
+                        ReaderKind::Manga,
+                        SessionBackend::Manga {
+                            volume: Arc::new(MangaVolume::demo(&book.title, manga_opts)),
+                        },
+                    )
+                }
+            }
+            BookFormat::Epub => {
+                if book.path.exists() {
+                    match extract_epub_image_spine(&book.path) {
+                        Ok(Some(img_vol)) => {
+                            let mut opts = manga_opts;
+                            opts.rtl = img_vol.rtl;
+                            match MangaVolume::open_epub_images(
+                                &book.path,
+                                img_vol.title,
+                                img_vol.entries,
+                                opts,
+                            ) {
+                                Ok(vol) => (
+                                    ReaderKind::Manga,
+                                    SessionBackend::Manga {
+                                        volume: Arc::new(vol),
+                                    },
+                                ),
+                                Err(err) => open_error_book(err, atlas),
+                            }
+                        }
+                        Ok(None) => match load_epub(&book.path) {
+                            Ok(raw) => {
+                                let paginated = paginate_book(&raw, width, height, prefs, atlas);
+                                (
+                                    ReaderKind::Text,
+                                    SessionBackend::Text {
+                                        raw,
+                                        paginated,
+                                        prefs,
+                                    },
+                                )
+                            }
+                            Err(err) => open_error_book(err, atlas),
+                        },
+                        Err(err) => open_error_book(err, atlas),
                     }
                 } else {
                     let raw = build_demo_text_book(&book.title, &book.author);
@@ -122,7 +163,13 @@ impl BookSession {
             }
             BookFormat::Txt | BookFormat::Pdf => {
                 let raw = if book.path.exists() && book.format == BookFormat::Txt {
-                    load_plain_text(&book.path)?
+                    match load_plain_text(&book.path) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            let (k, b) = open_error_book(err, atlas);
+                            return Self::finish_open(book, width, height, k, b);
+                        }
+                    }
                 } else {
                     build_demo_text_book(&book.title, &book.author)
                 };
@@ -137,6 +184,17 @@ impl BookSession {
                 )
             }
         };
+
+        Self::finish_open(book, width, height, kind, backend)
+    }
+
+    fn finish_open(
+        book: &BookRecord,
+        width: u32,
+        height: u32,
+        kind: ReaderKind,
+        backend: SessionBackend,
+    ) -> Result<Self> {
 
         let mut session = Self {
             book_id: book.id,
@@ -180,7 +238,7 @@ impl BookSession {
                 .pages
                 .iter()
                 .enumerate()
-                .step_by(10.max(1))
+                .step_by(10)
                 .map(|(idx, p)| TocEntry {
                     title: format!("Page {:03} — {}", idx + 1, p.label),
                     start_page: idx,
@@ -382,7 +440,8 @@ impl BookSession {
                 let h = self.height;
                 std::thread::spawn(move || {
                     for p in to_decode {
-                        if !cache.lock().unwrap().contains_key(&p) {
+                        let already_cached = cache.lock().unwrap().contains_key(&p);
+                        if !already_cached {
                             if let Ok(buf) = vol.render_page(p, w, h) {
                                 cache.lock().unwrap().insert(p, Arc::new(buf));
                             }

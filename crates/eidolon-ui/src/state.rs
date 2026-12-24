@@ -837,7 +837,7 @@ impl EidolonApp {
                 let delta = (dy * 100) / 1100;
                 let raw = (i32::from(st.start_val) + delta).clamp(0, 100) as u8;
                 let target = match st.kind {
-                    EdgeSwipeKind::Brightness => ((raw + 1) / 2 * 2).min(100),
+                    EdgeSwipeKind::Brightness => (raw.div_ceil(2) * 2).min(100),
                     EdgeSwipeKind::Warmth => ((raw + 5) / 10 * 10).min(100),
                 };
 
