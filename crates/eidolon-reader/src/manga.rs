@@ -13,6 +13,7 @@ use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use eidolon_gfx::{atkinson_1bit, floyd_steinberg_4bit};
@@ -79,7 +80,7 @@ pub struct VirtualMangaPage {
     pub label: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MangaVolume {
     pub path: PathBuf,
     pub title: String,
@@ -88,6 +89,10 @@ pub struct MangaVolume {
     /// Preserves explicit spine image order for image-based `.epub` / `.kepub.epub` manga.
     pub source_entries: Option<Vec<String>>,
     pub is_synthetic_demo: bool,
+    gamma_lut: [u8; 256],
+    /// Keeps the ZIP central directory open across page turns so large (~1 GB)
+    /// manga volumes never re-parse thousands of ZIP entries on every turn.
+    zip_cache: Arc<Mutex<Option<ZipArchive<File>>>>,
 }
 
 impl MangaVolume {
@@ -122,7 +127,7 @@ impl MangaVolume {
             .map(|s| s.to_string_lossy().replace(['_', '.'], " "))
             .unwrap_or_else(|| "Manga Volume".to_string());
 
-        Self::open_zip_entries_inner(path, title, names, None, options, &mut zip)
+        Self::open_zip_entries_inner(path, title, names, None, options, zip)
     }
 
     /// Open an image-based `.epub` / `.kepub.epub` manga archive using the exact
@@ -134,8 +139,8 @@ impl MangaVolume {
         options: MangaOptions,
     ) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-        let mut zip = ZipArchive::new(file)?;
-        Self::open_zip_entries_inner(path, title, entries.clone(), Some(entries), options, &mut zip)
+        let zip = ZipArchive::new(file)?;
+        Self::open_zip_entries_inner(path, title, entries.clone(), Some(entries), options, zip)
     }
 
     fn open_zip_entries_inner(
@@ -144,7 +149,7 @@ impl MangaVolume {
         names: Vec<String>,
         source_entries: Option<Vec<String>>,
         options: MangaOptions,
-        zip: &mut ZipArchive<File>,
+        mut zip: ZipArchive<File>,
     ) -> Result<Self> {
         let mut pages = Vec::with_capacity(names.len());
         let mut raw_buf = Vec::new();
@@ -200,6 +205,8 @@ impl MangaVolume {
             pages,
             source_entries,
             is_synthetic_demo: false,
+            gamma_lut: build_gamma_lut(options.gamma),
+            zip_cache: Arc::new(Mutex::new(Some(zip))),
         })
     }
 
@@ -219,6 +226,8 @@ impl MangaVolume {
             pages,
             source_entries: None,
             is_synthetic_demo: true,
+            gamma_lut: build_gamma_lut(options.gamma),
+            zip_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -230,26 +239,35 @@ impl MangaVolume {
 
         if self.is_synthetic_demo {
             let demo_img = synthesize_manga_panel_image(page_idx, &self.title);
-            return Ok(process_manga_image(
+            return Ok(process_manga_image_with_lut(
                 demo_img,
                 HalfCrop::Full,
                 self.options,
+                &self.gamma_lut,
                 target_w,
                 target_h,
             ));
         }
 
-        let file = File::open(&self.path)?;
-        let mut zip = ZipArchive::new(file)?;
-        let mut entry = zip.by_name(&vpage.archive_entry)?;
-        let mut bytes = Vec::with_capacity(entry.size().min(32 * 1024 * 1024) as usize);
-        entry.read_to_end(&mut bytes)?;
+        let bytes = {
+            let mut guard = self.zip_cache.lock().unwrap();
+            if guard.is_none() {
+                let file = File::open(&self.path)?;
+                *guard = Some(ZipArchive::new(file)?);
+            }
+            let zip = guard.as_mut().expect("zip initialized");
+            let mut entry = zip.by_name(&vpage.archive_entry)?;
+            let mut buf = Vec::with_capacity(entry.size().min(32 * 1024 * 1024) as usize);
+            entry.read_to_end(&mut buf)?;
+            buf
+        };
 
         let img = image::load_from_memory(&bytes)?;
-        Ok(process_manga_image(
+        Ok(process_manga_image_with_lut(
             img,
             vpage.half,
             self.options,
+            &self.gamma_lut,
             target_w,
             target_h,
         ))
@@ -265,7 +283,20 @@ pub fn process_manga_image(
     target_w: u32,
     target_h: u32,
 ) -> Vec<u8> {
-    let mut gray = img.to_luma8();
+    let lut = build_gamma_lut(opts.gamma);
+    process_manga_image_with_lut(img, half, opts, &lut, target_w, target_h)
+}
+
+fn process_manga_image_with_lut(
+    img: DynamicImage,
+    half: HalfCrop,
+    opts: MangaOptions,
+    lut: &[u8; 256],
+    target_w: u32,
+    target_h: u32,
+) -> Vec<u8> {
+    // Zero-copy conversion when source is already 8-bit grayscale (typical for KCC manga).
+    let mut gray = img.into_luma8();
 
     // 1. Optional spread split
     let (w, h) = gray.dimensions();
@@ -294,7 +325,6 @@ pub fn process_manga_image(
     };
 
     // 4. Gamma / contrast LUT (deepens lineart & lifts paper whites)
-    let lut = build_gamma_lut(opts.gamma);
     for px in &mut raw_resized {
         *px = lut[*px as usize];
     }

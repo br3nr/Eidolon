@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -252,7 +253,7 @@ pub struct EidolonApp {
     edge_swipe: Option<EdgeSwipeState>,
     touch_down_pos: Option<(i32, i32)>,
     pub hits: Vec<HitTarget>,
-    thumb_cache: HashMap<PathBuf, Option<RawThumbnail>>,
+    thumb_cache: HashMap<PathBuf, Option<Arc<RawThumbnail>>>,
     pub atlas: FontAtlas,
     pub canvas: Canvas,
     needs_redraw: Option<RefreshMode>,
@@ -518,17 +519,17 @@ impl EidolonApp {
         Ok(())
     }
 
-    pub fn thumbnail_for(&mut self, book: &BookRecord) -> Option<&RawThumbnail> {
+    pub fn thumbnail_for(&mut self, book: &BookRecord) -> Option<Arc<RawThumbnail>> {
         const MAX_CACHED_THUMBS: usize = 96;
         let path = book.thumb_path.as_ref()?.clone();
         if !self.thumb_cache.contains_key(&path) {
             if self.thumb_cache.len() >= MAX_CACHED_THUMBS {
                 self.thumb_cache.clear();
             }
-            let loaded = load_thumbnail(&path).ok();
+            let loaded = load_thumbnail(&path).ok().map(Arc::new);
             self.thumb_cache.insert(path.clone(), loaded);
         }
-        self.thumb_cache.get(&path).and_then(|o| o.as_ref())
+        self.thumb_cache.get(&path).and_then(|o| o.as_ref().cloned())
     }
 
     pub fn force_redraw(&mut self, mode: RefreshMode) {

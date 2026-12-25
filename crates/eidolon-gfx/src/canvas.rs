@@ -122,6 +122,12 @@ impl Canvas {
             return;
         };
         let stride = self.width as usize;
+        if r.x == 0 && r.w == self.width {
+            let start = (r.y as usize) * stride;
+            let len = (r.h as usize) * stride;
+            self.pixels[start..start + len].fill(gray);
+            return;
+        }
         let x0 = r.x as usize;
         let x1 = x0 + r.w as usize;
         for row in r.y as usize..(r.y as usize + r.h as usize) {
@@ -135,12 +141,20 @@ impl Canvas {
             return;
         };
         let stride = self.width as usize;
+        if r.x == 0 && r.w == self.width {
+            let start = (r.y as usize) * stride;
+            let len = (r.h as usize) * stride;
+            for px in &mut self.pixels[start..start + len] {
+                *px = !*px;
+            }
+            return;
+        }
         let x0 = r.x as usize;
         let w = r.w as usize;
         for row in r.y as usize..(r.y as usize + r.h as usize) {
             let start = row * stride + x0;
             for px in &mut self.pixels[start..start + w] {
-                *px = 255 - *px;
+                *px = !*px;
             }
         }
     }

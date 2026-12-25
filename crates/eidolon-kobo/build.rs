@@ -23,6 +23,7 @@ fn main() {
 
     let mut build = cc::Build::new();
     build
+        .opt_level(3)
         .file(fbink_dir.join("fbink.c"))
         .file(fbink_dir.join("cutef8/utf8.c"))
         .file(fbink_dir.join("cutef8/dfa.c"))

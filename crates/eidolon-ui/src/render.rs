@@ -473,7 +473,7 @@ fn draw_book_index(app: &mut EidolonApp, start: usize, end: usize, body_top: i32
 /// Draw embedded pre-dithered cover art or a refined cloth-bound typographic
 /// edition cover (zero loud corner badges).
 fn draw_book_cover(app: &mut EidolonApp, book: &BookRecord, rect: Rect) {
-    if let Some(thumb) = app.thumbnail_for(book).cloned() {
+    if let Some(thumb) = app.thumbnail_for(book) {
         app.canvas.fill_rect(rect, theme::PAPER_TINT);
         let ox = rect.x + ((rect.w as i32 - thumb.width as i32) / 2).max(0);
         let oy = rect.y + ((rect.h as i32 - thumb.height as i32) / 2).max(0);
