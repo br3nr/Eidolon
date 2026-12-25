@@ -182,6 +182,64 @@ pub fn ink_rule(canvas: &mut Canvas, x: i32, y: i32, width: u32) {
     canvas.draw_hline(x, y, width, 2, theme::INK);
 }
 
+/// Classic fine-press double hairline rule (2px ink + 2px paper gap + 1px hairline).
+pub fn double_rule(canvas: &mut Canvas, x: i32, y: i32, width: u32) {
+    canvas.draw_hline(x, y, width, 2, theme::INK);
+    canvas.draw_hline(x, y + 4, width, 1, theme::HAIRLINE);
+}
+
+/// Subtle printmaker corner registration ticks around `rect` (clean open edges).
+pub fn corner_ticks(canvas: &mut Canvas, rect: Rect, len: u32, gray: u8) {
+    let l = len.min(rect.w / 3).min(rect.h / 3);
+    // Top-left
+    canvas.draw_hline(rect.x, rect.y, l, 1, gray);
+    canvas.draw_vline(rect.x, rect.y, l, 1, gray);
+    // Top-right
+    canvas.draw_hline(rect.right() - l as i32, rect.y, l, 1, gray);
+    canvas.draw_vline(rect.right() - 1, rect.y, l, 1, gray);
+    // Bottom-left
+    canvas.draw_hline(rect.x, rect.bottom() - 1, l, 1, gray);
+    canvas.draw_vline(rect.x, rect.bottom() - l as i32, l, 1, gray);
+    // Bottom-right
+    canvas.draw_hline(rect.right() - l as i32, rect.bottom() - 1, l, 1, gray);
+    canvas.draw_vline(rect.right() - 1, rect.bottom() - l as i32, l, 1, gray);
+}
+
+/// Tactile crisp hard-edge printed book-block depth (2px ink edge + 1px fore-edge page line).
+pub fn book_edge_shadow(canvas: &mut Canvas, rect: Rect) {
+    // Hard 2px right & bottom shadow offset
+    canvas.fill_rect(Rect::new(rect.right(), rect.y + 4, 3, rect.h - 2), theme::CHARCOAL);
+    canvas.fill_rect(Rect::new(rect.x + 4, rect.bottom(), rect.w - 1, 3), theme::CHARCOAL);
+    // Delicate 1px paper fore-edge accent
+    canvas.draw_vline(rect.right() + 5, rect.y + 8, rect.h.saturating_sub(8), 1, theme::HAIRLINE);
+}
+
+/// Crisp 1px drafted battery cell (28x14) with proportional ink charge fill.
+pub fn battery_glyph(canvas: &mut Canvas, x: i32, y: i32, percent: u8, charging: bool) {
+    let body = Rect::new(x, y, 28, 14);
+    canvas.stroke_rect(body, 1, theme::SLATE);
+    // Positive terminal nub
+    canvas.fill_rect(Rect::new(body.right(), y + 4, 3, 6), theme::SLATE);
+    let inner_w = 22u32;
+    let fill_w = ((u32::from(percent.min(100)) * inner_w) + 50) / 100;
+    if fill_w > 0 {
+        let shade = if charging || percent <= 15 {
+            theme::INK
+        } else {
+            theme::CHARCOAL
+        };
+        canvas.fill_rect(Rect::new(x + 3, y + 3, fill_w.min(inner_w), 8), shade);
+    }
+}
+
+/// Minimalist 3-bar ascending signal mark for active Wi-Fi radio.
+pub fn wifi_glyph(canvas: &mut Canvas, x: i32, y: i32, active: bool) {
+    let shade = if active { theme::INK } else { theme::HAIRLINE };
+    canvas.fill_rect(Rect::new(x, y + 8, 3, 6), shade);
+    canvas.fill_rect(Rect::new(x + 5, y + 4, 3, 10), shade);
+    canvas.fill_rect(Rect::new(x + 10, y, 3, 14), shade);
+}
+
 /// Subtle dotted editorial leader line.
 pub fn dotted_rule(canvas: &mut Canvas, x: i32, y: i32, width: u32) {
     let mut px = x;

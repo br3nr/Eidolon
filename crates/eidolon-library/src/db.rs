@@ -385,6 +385,29 @@ impl LibraryDb {
         })
     }
 
+    /// Return pages read per day over the trailing 7-day window (`[today-6 ..= today]`).
+    pub fn reading_week_days(&self) -> Result<[u32; 7]> {
+        let today = current_day_key();
+        let start = today - 6;
+        let mut out = [0u32; 7];
+        let mut stmt = self.conn.prepare(
+            "SELECT day_key, COALESCE(SUM(pages), 0)
+             FROM reading_log WHERE day_key >= ?1 AND day_key <= ?2
+             GROUP BY day_key",
+        )?;
+        let rows = stmt.query_map(params![start, today], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (dk, pages) = row?;
+            let idx = (dk - start) as usize;
+            if idx < 7 {
+                out[idx] = pages.max(0) as u32;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn count(&self) -> Result<usize> {
         let c: i64 = self
             .conn
@@ -578,5 +601,9 @@ mod tests {
         assert_eq!(st.today_pages, 3);
         assert_eq!(st.today_secs, 30 + 50 + 180);
         assert!((st.avg_secs_per_page - (260.0 / 3.0)).abs() < 0.1);
+
+        let week = db.reading_week_days().unwrap();
+        assert_eq!(week[6], 3);
+        assert_eq!(week[0], 0);
     }
 }

@@ -217,6 +217,7 @@ pub struct EidolonApp {
     pub toc_show_bookmarks: bool,
     pub reader_page_annotations: Vec<VectorStroke>,
     pub reading_stats: ReadingStats,
+    pub reading_week: [u32; 7],
     page_entered_at: Instant,
     pub reader_prefs: ReaderPrefs,
     pub manga_opts: MangaOptions,
@@ -281,6 +282,7 @@ impl EidolonApp {
             Vec::new()
         };
         let reading_stats = db.reading_stats_today(None).unwrap_or_default();
+        let reading_week = db.reading_week_days().unwrap_or([0; 7]);
         Ok(Self {
             screen: Screen::Library,
             view_mode: LibraryViewMode::Grid,
@@ -310,6 +312,7 @@ impl EidolonApp {
             toc_show_bookmarks: false,
             reader_page_annotations: Vec::new(),
             reading_stats,
+            reading_week,
             page_entered_at: Instant::now(),
             reader_prefs: ReaderPrefs::default(),
             manga_opts: MangaOptions::default(),
@@ -1274,6 +1277,7 @@ impl EidolonApp {
                 self.reader_bookmarks.clear();
                 self.reader_page_annotations.clear();
                 self.reading_stats = db.reading_stats_today(None).unwrap_or_default();
+                self.reading_week = db.reading_week_days().unwrap_or([0; 7]);
                 self.overlay = Overlay::None;
                 self.screen = Screen::Library;
                 let _ = self.reload_books(db);
@@ -1809,6 +1813,7 @@ impl EidolonApp {
         self.page_entered_at = Instant::now();
         let _ = db.record_reading_turn(book_id, elapsed);
         self.reading_stats = db.reading_stats_today(Some(book_id)).unwrap_or_default();
+        self.reading_week = db.reading_week_days().unwrap_or([0; 7]);
         self.persist_reader_progress(db);
         self.reload_reader_extras(db);
 

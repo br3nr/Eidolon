@@ -424,6 +424,11 @@ fn run_sim_snapshots(out_dir: PathBuf, lib_dir: Option<PathBuf>) -> Result<()> {
     app.render_and_flush(&mut display)?;
     display.save_png(&out_dir.join("07_notes_preview.png"))?;
 
+    // 7b. Notes Studio Day-Log Almanac Template
+    app.apply_action(Action::NotesCycleTemplate, &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("07b_notes_daylog.png"))?;
+
     // 8. Addons Providers & Demo Catalog Browser
     app.apply_action(Action::SwitchScreen(Screen::Addons), &db, &mut display, &mut sys)?;
     app.render_and_flush(&mut display)?;

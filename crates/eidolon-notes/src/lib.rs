@@ -78,6 +78,7 @@ pub enum PageTemplate {
     DotGrid,
     Ruled,
     Grid,
+    DayLog,
     Cornell,
     Blank,
 }
@@ -86,6 +87,7 @@ impl PageTemplate {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Grid => "Grid",
+            Self::DayLog => "Day",
             Self::DotGrid => "Dots",
             Self::Ruled => "Ruled",
             Self::Cornell => "Margin",
@@ -95,7 +97,8 @@ impl PageTemplate {
 
     pub const fn next(self) -> Self {
         match self {
-            Self::Grid => Self::Ruled,
+            Self::Grid => Self::DayLog,
+            Self::DayLog => Self::Ruled,
             Self::Ruled => Self::Cornell,
             Self::Cornell => Self::DotGrid,
             Self::DotGrid => Self::Blank,
@@ -108,6 +111,7 @@ impl PageTemplate {
         match s.to_ascii_uppercase().as_str() {
             "RULED" => Self::Ruled,
             "GRID" => Self::Grid,
+            "DAY" | "DAYLOG" | "TIMELINE" => Self::DayLog,
             "CORNELL" | "MARGIN" => Self::Cornell,
             "BLANK" => Self::Blank,
             "DOTS" | "DOTGRID" => Self::DotGrid,
@@ -417,6 +421,49 @@ pub fn draw_template(canvas: &mut Canvas, rect: Rect, template: PageTemplate) {
                 canvas.draw_hline(rect.x + 1, y, rect.w - 2, 1, shade);
                 y += step;
                 row += 1;
+            }
+        }
+        PageTemplate::DayLog => {
+            // Fine 44px stationery graph grid with a left schedule gutter, top focus strip,
+            // and quiet bottom reflection band separated by a fine dotted rule.
+            let step = 44;
+            let gutter_x = rect.x + step * 3;
+            let focus_y = rect.y + step * 3;
+            let footer_y = rect.bottom() - step * 4;
+
+            let mut x = rect.x + step;
+            while x < rect.right() - 4 {
+                canvas.draw_vline(x, rect.y + 1, rect.h - 2, 1, color::SOFT_WHITE);
+                x += step;
+            }
+            let mut y = rect.y + step;
+            while y < rect.bottom() - 4 {
+                canvas.draw_hline(rect.x + 1, y, rect.w - 2, 1, color::SOFT_WHITE);
+                y += step;
+            }
+            // Top focus strip divider (subtle double hairline)
+            canvas.draw_hline(rect.x + 1, focus_y, rect.w - 2, 1, color::MUTED_GRAY);
+            // Left vertical timeline rule
+            canvas.draw_vline(
+                gutter_x,
+                focus_y,
+                (footer_y - focus_y).max(0) as u32,
+                1,
+                color::LIGHT_GRAY,
+            );
+            // Subtle horizontal hour ticks every 3 grid rows (132px: 06:00 .. 24:00)
+            let mut ty = focus_y + step * 2;
+            let mut ticks = 0u32;
+            while ty < footer_y - step && ticks < 10 {
+                canvas.draw_hline(gutter_x - 8, ty, 16, 1, color::MUTED_GRAY);
+                ty += step * 3;
+                ticks += 1;
+            }
+            // Quiet bottom dotted reflection rule
+            let mut dx = rect.x + 12;
+            while dx < rect.right() - 12 {
+                canvas.fill_rect(Rect::new(dx, footer_y, 2, 1), color::MUTED_GRAY);
+                dx += 8;
             }
         }
         PageTemplate::Cornell => {
