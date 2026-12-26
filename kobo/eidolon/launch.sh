@@ -57,6 +57,19 @@ done
 
 rm -f /tmp/nickel-hardware-status /run/kobo/udev/fifo
 
+# Ensure CPU scales down cleanly while reading (bursts to full speed on page turns)
+for gov in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+    if [ -w "${gov}" ]; then
+        echo interactive > "${gov}" 2>/dev/null || echo ondemand > "${gov}" 2>/dev/null || true
+    fi
+done
+
+# Power down idle Wi-Fi & Bluetooth combo radio left active by Nickel (saves ~150 mW
+# and prevents Sunxi deep-suspend EPERM rejections; toggled back on when needed).
+if [ -x "${TMP_RUN}/wifi-down.sh" ]; then
+    "${TMP_RUN}/wifi-down.sh" >> "${LOG_FILE}" 2>&1 || true
+fi
+
 while true; do
     LIBC_FATAL_STDERR_=1 "${EIDOLON_DIR}/eidolon" >> "${LOG_FILE}" 2>&1
     RC=$?

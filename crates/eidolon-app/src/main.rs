@@ -181,10 +181,16 @@ fn run_kobo(args: &[String]) -> Result<i32> {
             }
         }
 
+        // Keep CPU asleep in kernel `poll(2)` when idle so Cortex-A53 cores drop into
+        // low-power WFI; `poll(2)` still wakes in <0.1 ms on any touch, stylus, or button.
         let poll_wait = if app.is_drawing_active() {
             Duration::from_millis(25)
+        } else if app.downloading_title.is_some() || wifi_srv.is_some() {
+            Duration::from_millis(400)
+        } else if app.screen == Screen::Sleep {
+            Duration::from_secs(30)
         } else {
-            Duration::from_millis(200)
+            Duration::from_millis(2500)
         };
         if let Some(ev) = input.poll_event(poll_wait)? {
             last_activity = Instant::now();

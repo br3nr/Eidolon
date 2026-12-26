@@ -1,9 +1,11 @@
 //! Kobo Sage sysfs controls for ComfortLight PRO frontlight, battery, Wi-Fi,
 //! and deep suspend (`mem`) with clean frontlight save/restore.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use eidolon_hal::{SystemControl, SystemStatus};
@@ -13,6 +15,12 @@ pub struct KoboSystem {
     white_led: Option<PathBuf>,
     warmth_mixer: Option<PathBuf>,
     warmth_is_0_to_10: bool,
+    /// Cache battery/charging PMIC I2C reads for 30s to avoid waking the PMIC bus on idle polls.
+    cached_battery: Cell<u8>,
+    cached_charging: Cell<bool>,
+    last_battery_poll: Cell<Option<Instant>>,
+    cached_usb: Cell<bool>,
+    last_usb_poll: Cell<Option<Instant>>,
 }
 
 impl KoboSystem {
@@ -42,6 +50,11 @@ impl KoboSystem {
             white_led,
             warmth_mixer,
             warmth_is_0_to_10,
+            cached_battery: Cell::new(100),
+            cached_charging: Cell::new(false),
+            last_battery_poll: Cell::new(None),
+            cached_usb: Cell::new(false),
+            last_usb_poll: Cell::new(None),
         };
         sys.refresh_telemetry();
         sys
@@ -63,6 +76,13 @@ impl KoboSystem {
             self.status.charging = st.eq_ignore_ascii_case("charging");
         }
         self.status.usb_connected = read_usb_connected();
+
+        let now = Instant::now();
+        self.cached_battery.set(self.status.battery_percent);
+        self.cached_charging.set(self.status.charging);
+        self.last_battery_poll.set(Some(now));
+        self.cached_usb.set(self.status.usb_connected);
+        self.last_usb_poll.set(Some(now));
 
         if let Some(b) = self
             .white_led
@@ -114,17 +134,37 @@ impl Default for KoboSystem {
 
 impl SystemControl for KoboSystem {
     fn status(&self) -> SystemStatus {
+        let now = Instant::now();
+        let battery_stale = self
+            .last_battery_poll
+            .get()
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30));
+        if battery_stale {
+            if let Some(cap) = read_u8_sysfs(&[
+                "/sys/class/power_supply/battery/capacity",
+                "/sys/class/power_supply/mc13892_bat/capacity",
+            ]) {
+                self.cached_battery.set(cap.min(100));
+            }
+            if let Some(st) = read_string_sysfs(&["/sys/class/power_supply/battery/status"]) {
+                self.cached_charging.set(st.eq_ignore_ascii_case("charging"));
+            }
+            self.last_battery_poll.set(Some(now));
+        }
+
+        let usb_stale = self
+            .last_usb_poll
+            .get()
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2));
+        if usb_stale {
+            self.cached_usb.set(read_usb_connected());
+            self.last_usb_poll.set(Some(now));
+        }
+
         let mut copy = self.status;
-        if let Some(cap) = read_u8_sysfs(&[
-            "/sys/class/power_supply/battery/capacity",
-            "/sys/class/power_supply/mc13892_bat/capacity",
-        ]) {
-            copy.battery_percent = cap.min(100);
-        }
-        if let Some(st) = read_string_sysfs(&["/sys/class/power_supply/battery/status"]) {
-            copy.charging = st.eq_ignore_ascii_case("charging");
-        }
-        copy.usb_connected = read_usb_connected();
+        copy.battery_percent = self.cached_battery.get();
+        copy.charging = self.cached_charging.get();
+        copy.usb_connected = self.cached_usb.get();
         copy
     }
 
@@ -182,34 +222,67 @@ impl SystemControl for KoboSystem {
     }
 
     fn request_sleep(&mut self) -> Result<bool> {
-        use std::time::{Duration, SystemTime};
+        // 1. Unconditionally power down Wi-Fi & Bluetooth combo chip before suspend
+        //    (Nickel or BT can leave `moal`/`mlan`/BT powered even when `wlan0` is down,
+        //    causing Sunxi's kernel to reject `/sys/power/state` with EPERM).
+        let _ = self.set_wifi(false);
 
-        // 1. Tell Kobo's NTX/Sunxi kernel to prepare subsystems (touch/EPDC) for deep suspend.
+        // 2. Tell Kobo's NTX/Sunxi kernel to prepare subsystems (touch/EPDC) for deep suspend.
         let has_extended = Path::new("/sys/power/state-extended").exists();
         if has_extended {
-            if let Err(err) = fs::write("/sys/power/state-extended", "1") {
+            if let Err(err) = fs::write("/sys/power/state-extended", "1\n") {
                 eprintln!("[eidolon] suspend: state-extended=1 failed: {err}");
                 return Ok(false);
             }
         }
 
-        // 2. Sync storage and let power-button release / touch IRQs & EPDC settle (~1.2s).
+        // 3. Sync storage and let power-button release, radio teardown & EPDC settle.
         let _ = Command::new("sync").status();
         std::thread::sleep(Duration::from_millis(1200));
 
-        // 3. Enter suspend-to-RAM. Use SystemTime (RTC-backed) because CLOCK_MONOTONIC
-        //    pauses during Linux `mem` suspend.
-        let t_wall = SystemTime::now();
-        let write_res = fs::write("/sys/power/state", "mem");
-
-        // 4. Always clear state-extended on resume or error.
-        if has_extended {
-            let _ = fs::write("/sys/power/state-extended", "0");
+        // 4. Enter suspend-to-RAM (retry up to 3 times if EPDC/IRQ is still settling).
+        //    Use SystemTime (RTC-backed) because CLOCK_MONOTONIC pauses during `mem` sleep.
+        let mut final_res: std::io::Result<Duration> = Err(std::io::Error::other("not attempted"));
+        for attempt in 1..=3 {
+            let t_wall = SystemTime::now();
+            match fs::write("/sys/power/state", "mem\n") {
+                Ok(()) => {
+                    final_res = Ok(t_wall.elapsed().unwrap_or(Duration::ZERO));
+                    break;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[eidolon] suspend attempt {attempt}/3 (mem) rejected by kernel: {err}"
+                    );
+                    if attempt < 3 {
+                        std::thread::sleep(Duration::from_millis(1500));
+                    } else {
+                        // Fallback: try `standby` if `mem` is blocked (e.g. USB charging)
+                        let t_sb = SystemTime::now();
+                        match fs::write("/sys/power/state", "standby\n") {
+                            Ok(()) => {
+                                final_res = Ok(t_sb.elapsed().unwrap_or(Duration::ZERO));
+                            }
+                            Err(sb_err) => {
+                                eprintln!(
+                                    "[eidolon] standby fallback also rejected: {sb_err}"
+                                );
+                                log_suspend_diagnostics();
+                                final_res = Err(err);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        let elapsed = t_wall.elapsed().unwrap_or(Duration::ZERO);
-        match write_res {
-            Ok(()) => {
+        // 5. Always clear state-extended on resume or error.
+        if has_extended {
+            let _ = fs::write("/sys/power/state-extended", "0\n");
+        }
+
+        match final_res {
+            Ok(elapsed) => {
                 eprintln!(
                     "[eidolon] suspend resumed cleanly after {:.1}s",
                     elapsed.as_secs_f64()
@@ -227,6 +300,27 @@ impl SystemControl for KoboSystem {
             }
         }
     }
+}
+
+/// Dump compact kernel power diagnostics to `eidolon.log` when suspend fails, so we can
+/// pinpoint any remaining driver/module holding a suspend lock on Kobo Sage.
+fn log_suspend_diagnostics() {
+    let uid = unsafe { libc::geteuid() };
+    let states = fs::read_to_string("/sys/power/state")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let usb = read_string_sysfs(&["/sys/class/power_supply/usb/online"]).unwrap_or_default();
+    let mods: Vec<String> = fs::read_to_string("/proc/modules")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .map(String::from)
+        .collect();
+    eprintln!(
+        "[eidolon] suspend diag: euid={uid}, states=[{states}], usb_online={usb}, modules=[{}]",
+        mods.join(",")
+    );
 }
 
 fn find_first_existing(paths: &[&str]) -> Option<PathBuf> {

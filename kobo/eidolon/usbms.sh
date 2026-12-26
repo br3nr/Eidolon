@@ -118,10 +118,12 @@ fi
 # Repair any minor FAT dirty bits and remount /mnt/onboard cleanly
 dosfsck -a -w "${PARTITION}" >> "${LOG}" 2>&1 || true
 MOUNT_ARGS="noatime,nodiratime,shortname=mixed,utf8"
-mount -t vfat -o "${MOUNT_ARGS}" "${PARTITION}" /mnt/onboard >> "${LOG}" 2>&1
+mount -t vfat -o "${MOUNT_ARGS},tz=UTC" "${PARTITION}" /mnt/onboard >> "${LOG}" 2>&1 || \
+    mount -t vfat -o "${MOUNT_ARGS}" "${PARTITION}" /mnt/onboard >> "${LOG}" 2>&1
 
 if [ -e "/dev/mmcblk1p1" ] && [ -d "/mnt/sd" ]; then
-    mount -t vfat -o "${MOUNT_ARGS}" /dev/mmcblk1p1 /mnt/sd >> "${LOG}" 2>&1 || true
+    mount -t vfat -o "${MOUNT_ARGS},tz=UTC" /dev/mmcblk1p1 /mnt/sd >> "${LOG}" 2>&1 || \
+        mount -t vfat -o "${MOUNT_ARGS}" /dev/mmcblk1p1 /mnt/sd >> "${LOG}" 2>&1 || true
 fi
 
 echo "[usbms] remounted /mnt/onboard cleanly at $(date)" >> "${LOG}"

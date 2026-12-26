@@ -71,7 +71,7 @@ fn walk_dir(
         let file_size = meta.len();
 
         if let Ok(Some((prev_mtime, prev_size))) = db.file_fingerprint(&path) {
-            if prev_mtime == mtime && prev_size == file_size {
+            if prev_size == file_size && same_fat32_timestamp(prev_mtime, mtime) {
                 stats.skipped_unchanged += 1;
                 continue;
             }
@@ -155,6 +155,21 @@ fn index_single_file(
         last_opened: 0,
         thumb_path,
     })
+}
+
+/// Compare two FAT32 `mtime` timestamps tolerating both 2-second FAT granularity
+/// and timezone shifts across macOS / Nickel / Linux `vfat` remounts (exact 15-min
+/// multiples within ±14 hours) so unchanged books never trigger 30s+ rescans on boot.
+fn same_fat32_timestamp(a: i64, b: i64) -> bool {
+    let diff = (a - b).abs();
+    if diff <= 2 {
+        return true;
+    }
+    if diff <= 50_400 {
+        let rem = diff % 900;
+        return rem <= 2 || (900 - rem) <= 2;
+    }
+    false
 }
 
 fn simple_hash_key(path: &Path) -> String {
@@ -495,5 +510,19 @@ mod tests {
         assert!(manga.thumb_path.is_some());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fat32_timestamp_tolerates_timezone_shifts_but_detects_real_edits() {
+        let base = 1_785_712_994i64;
+        assert!(same_fat32_timestamp(base, base));
+        assert!(same_fat32_timestamp(base, base + 2));
+        // +8h AWST timezone shift on vfat remount -> skipped
+        assert!(same_fat32_timestamp(base, base + 8 * 3600));
+        assert!(same_fat32_timestamp(base, base - 8 * 3600 + 2));
+        // Real file edit 7 minutes later -> NOT skipped
+        assert!(!same_fat32_timestamp(base, base + 420));
+        // Real file edit 3 days later -> NOT skipped
+        assert!(!same_fat32_timestamp(base, base + 3 * 86_400));
     }
 }
