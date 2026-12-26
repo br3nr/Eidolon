@@ -5,10 +5,8 @@
 INTERFACE="${INTERFACE:-wlan0}"
 WIFI_MODULE="${WIFI_MODULE:-moal}"
 
-# 1. Tear down Wi-Fi userspace & network interface
-killall -q udhcpc default.script 2>/dev/null || true
-wpa_cli -i "${INTERFACE}" terminate >/dev/null 2>&1 || true
-killall -q wpa_supplicant 2>/dev/null || true
+# 1. Tear down Wi-Fi userspace & network interface (avoid wpa_cli which can block on stale sockets)
+killall -q udhcpc default.script wpa_supplicant 2>/dev/null || true
 ifconfig "${INTERFACE}" down 2>/dev/null || true
 
 # 2. Tear down Bluetooth (shares combo chip on Kobo Sage; blocks deep suspend if left active)
