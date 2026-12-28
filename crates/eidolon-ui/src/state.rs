@@ -482,11 +482,12 @@ impl EidolonApp {
         self.force_redraw(RefreshMode::FullClear);
         self.render_and_flush(display)?;
 
-        // Defer kernel suspend-to-RAM by a 1.2s non-blocking grace window so:
+        // Defer kernel suspend-to-RAM by a 2.5s non-blocking grace window so:
         // 1. Swift lock -> unlock wakes in <0.2s without ever entering or racing `mem` suspend.
-        // 2. The Sleep screen FullClear (~450ms) and Power-button IRQ fully settle before
-        //    `/sys/power/state` is written, letting real sleep succeed on attempt 1/3.
-        self.pending_suspend_at = Some(Instant::now() + Duration::from_millis(1200));
+        // 2. Kobo Sage's Sunxi EPDC hardware power-down timer (~2.0-2.3s after the Sleep
+        //    screen FullClear) fully completes before `/sys/power/state` is written,
+        //    so deep suspend succeeds cleanly on attempt 1/3 instead of EPERM-aborting.
+        self.pending_suspend_at = Some(Instant::now() + Duration::from_millis(2500));
         Ok(())
     }
 

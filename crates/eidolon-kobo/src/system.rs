@@ -283,7 +283,7 @@ impl SystemControl for KoboSystem {
                         "[eidolon] suspend attempt {attempt}/3 (mem) rejected by kernel: {err}"
                     );
                     if attempt < 3 {
-                        std::thread::sleep(Duration::from_millis(400));
+                        std::thread::sleep(Duration::from_millis(1000));
                     } else {
                         // Fallback: try `standby` if `mem` is blocked (e.g. USB charging)
                         let t_sb = SystemTime::now();

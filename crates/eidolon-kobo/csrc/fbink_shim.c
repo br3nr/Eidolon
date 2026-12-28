@@ -125,7 +125,8 @@ int eidolon_fbink_blit_gray8(
     bool is_fullscreen = (g_view_width > 0 && g_view_height > 0 &&
                           (uint32_t) width * 2 >= g_view_width &&
                           (uint32_t) height * 2 >= g_view_height);
-    if (is_fullscreen || g_last_mode_code == 0 || g_last_mode_code == 1 || g_last_mode_code == 3) {
+    if (g_last_mode_code != 255 &&
+        (is_fullscreen || g_last_mode_code == 0 || g_last_mode_code == 1 || g_last_mode_code == 3)) {
         if (is_fullscreen || mode_code >= 2 || g_last_mode_code == 3) {
             fbink_wait_for_complete(fbfd, LAST_MARKER);
         }
