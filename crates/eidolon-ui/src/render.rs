@@ -747,12 +747,11 @@ fn draw_book_index(app: &mut EidolonApp, start: usize, end: usize, body_top: i32
 /// Draw embedded pre-dithered cover art or a refined cloth-bound typographic
 /// edition cover with tactile printed book-block edges (zero loud corner badges).
 fn draw_book_cover(app: &mut EidolonApp, book: &BookRecord, rect: Rect) {
-    ui::book_edge_shadow(&mut app.canvas, rect);
     if let Some(thumb) = app.thumbnail_for(book) {
-        app.canvas.fill_rect(rect, theme::PAPER_TINT);
-        // Aspect-fit thumbnail strictly inside `rect` so compact covers (e.g.
-        // Page 1 desk spotlight `102×146` or shorter Page 1 grid slots) never
-        // spill outside their frame onto neighboring titles or rows.
+        // Aspect-fit thumbnail strictly inside `rect` and hug both the tactile
+        // book-block shadow and 1px ink border directly to the fitted cover rect
+        // so there is never overflow or uneven letterbox framing in any view
+        // (Library grid, Page 1 desk spotlight, or Book Detail preview modal).
         let scale_w = rect.w as f32 / thumb.width.max(1) as f32;
         let scale_h = rect.h as f32 / thumb.height.max(1) as f32;
         let scale = scale_w.min(scale_h);
@@ -760,15 +759,15 @@ fn draw_book_cover(app: &mut EidolonApp, book: &BookRecord, rect: Rect) {
         let draw_h = ((thumb.height as f32 * scale).round() as u32).clamp(1, rect.h);
         let ox = rect.x + ((rect.w as i32 - draw_w as i32) / 2);
         let oy = rect.y + ((rect.h as i32 - draw_h as i32) / 2);
-        app.canvas.blit_gray8_scaled(
-            Rect::new(ox, oy, draw_w, draw_h),
-            thumb.width,
-            thumb.height,
-            &thumb.pixels,
-        );
-        app.canvas.stroke_rect(rect, 1, theme::CHARCOAL);
+        let fit = Rect::new(ox, oy, draw_w, draw_h);
+        ui::book_edge_shadow(&mut app.canvas, fit);
+        app.canvas
+            .blit_gray8_scaled(fit, thumb.width, thumb.height, &thumb.pixels);
+        app.canvas.stroke_rect(fit, 1, theme::CHARCOAL);
         return;
     }
+
+    ui::book_edge_shadow(&mut app.canvas, rect);
 
     // Quiet cloth-bound edition cover
     let is_dark = book.format == BookFormat::Cbz;
