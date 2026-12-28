@@ -1129,7 +1129,7 @@ impl EidolonApp {
             Action::SwitchScreen(s) => {
                 self.screen = s;
                 self.overlay = Overlay::None;
-                self.force_redraw(RefreshMode::PartialGray);
+                self.force_redraw(RefreshMode::FullClear);
             }
             Action::ToggleQuickDrawer => {
                 self.overlay = if self.overlay == Overlay::QuickDrawer {
@@ -1149,13 +1149,13 @@ impl EidolonApp {
                 self.filter.shelf = Some(shelf);
                 self.page = 0;
                 self.reload_books(db)?;
-                self.force_redraw(RefreshMode::PartialGray);
+                self.force_redraw(RefreshMode::FullClear);
             }
             Action::CycleSort => {
                 self.filter.sort = self.filter.sort.next();
                 self.page = 0;
                 self.reload_books(db)?;
-                self.force_redraw(RefreshMode::PartialGray);
+                self.force_redraw(RefreshMode::FullClear);
             }
             Action::ToggleViewMode => {
                 self.view_mode = match self.view_mode {
@@ -1164,7 +1164,7 @@ impl EidolonApp {
                 };
                 self.page = 0;
                 self.save_settings();
-                self.force_redraw(RefreshMode::PartialGray);
+                self.force_redraw(RefreshMode::FullClear);
             }
             Action::OpenSearch => {
                 self.overlay = Overlay::Search;
@@ -1210,7 +1210,13 @@ impl EidolonApp {
                     self.step_reader(-1, db)?;
                 } else if self.screen == Screen::Library && self.page > 0 {
                     self.page -= 1;
-                    self.force_redraw(RefreshMode::PartialGray);
+                    // Full cover-grid pages shift layout & swap dark cover art; use a
+                    // clean flashing FullClear so Page 1/Page 2 covers never ghost behind.
+                    let mode = match self.view_mode {
+                        LibraryViewMode::Grid => RefreshMode::FullClear,
+                        LibraryViewMode::List => RefreshMode::PartialGray,
+                    };
+                    self.force_redraw(mode);
                 }
             }
             Action::NextPage => {
@@ -1218,7 +1224,11 @@ impl EidolonApp {
                     self.step_reader(1, db)?;
                 } else if self.screen == Screen::Library && self.page + 1 < self.total_pages() {
                     self.page += 1;
-                    self.force_redraw(RefreshMode::PartialGray);
+                    let mode = match self.view_mode {
+                        LibraryViewMode::Grid => RefreshMode::FullClear,
+                        LibraryViewMode::List => RefreshMode::PartialGray,
+                    };
+                    self.force_redraw(mode);
                 }
             }
             Action::OpenBook(idx) => {

@@ -750,10 +750,22 @@ fn draw_book_cover(app: &mut EidolonApp, book: &BookRecord, rect: Rect) {
     ui::book_edge_shadow(&mut app.canvas, rect);
     if let Some(thumb) = app.thumbnail_for(book) {
         app.canvas.fill_rect(rect, theme::PAPER_TINT);
-        let ox = rect.x + ((rect.w as i32 - thumb.width as i32) / 2).max(0);
-        let oy = rect.y + ((rect.h as i32 - thumb.height as i32) / 2).max(0);
-        app.canvas
-            .blit_gray8(ox, oy, thumb.width, thumb.height, &thumb.pixels);
+        // Aspect-fit thumbnail strictly inside `rect` so compact covers (e.g.
+        // Page 1 desk spotlight `102×146` or shorter Page 1 grid slots) never
+        // spill outside their frame onto neighboring titles or rows.
+        let scale_w = rect.w as f32 / thumb.width.max(1) as f32;
+        let scale_h = rect.h as f32 / thumb.height.max(1) as f32;
+        let scale = scale_w.min(scale_h);
+        let draw_w = ((thumb.width as f32 * scale).round() as u32).clamp(1, rect.w);
+        let draw_h = ((thumb.height as f32 * scale).round() as u32).clamp(1, rect.h);
+        let ox = rect.x + ((rect.w as i32 - draw_w as i32) / 2);
+        let oy = rect.y + ((rect.h as i32 - draw_h as i32) / 2);
+        app.canvas.blit_gray8_scaled(
+            Rect::new(ox, oy, draw_w, draw_h),
+            thumb.width,
+            thumb.height,
+            &thumb.pixels,
+        );
         app.canvas.stroke_rect(rect, 1, theme::CHARCOAL);
         return;
     }

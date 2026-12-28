@@ -328,6 +328,54 @@ impl Canvas {
         }
     }
 
+    /// Blit an 8-bit grayscale image scaled to fit strictly inside `dst` (never
+    /// overflowing `dst` bounds). Uses crisp box-averaged downsampling when
+    /// shrinking (e.g. `360×510` thumbnails into `102×146` spotlight covers) and
+    /// delegates directly to `blit_gray8` when dimensions already match.
+    pub fn blit_gray8_scaled(&mut self, dst: Rect, src_w: u32, src_h: u32, src: &[u8]) {
+        let need = (src_w as usize) * (src_h as usize);
+        if dst.w == 0 || dst.h == 0 || src_w == 0 || src_h == 0 || src.len() < need {
+            return;
+        }
+        if dst.w == src_w && dst.h == src_h {
+            self.blit_gray8(dst.x, dst.y, src_w, src_h, src);
+            return;
+        }
+        let Some(clipped) = dst.clamp_to(self.width, self.height) else {
+            return;
+        };
+        let dst_stride = self.width as usize;
+        let src_stride = src_w as usize;
+        let dw = dst.w as u64;
+        let dh = dst.h as u64;
+        let sw = src_w as u64;
+        let sh = src_h as u64;
+
+        for cy in 0..clipped.h as i32 {
+            let dy = (clipped.y + cy - dst.y) as u64;
+            let sy0 = ((dy * sh) / dh) as usize;
+            let sy1 = ((((dy + 1) * sh) / dh) as usize).max(sy0 + 1).min(src_h as usize);
+            let d_row = (clipped.y + cy) as usize * dst_stride;
+
+            for cx in 0..clipped.w as i32 {
+                let dx = (clipped.x + cx - dst.x) as u64;
+                let sx0 = ((dx * sw) / dw) as usize;
+                let sx1 = ((((dx + 1) * sw) / dw) as usize).max(sx0 + 1).min(src_w as usize);
+
+                let mut sum = 0u32;
+                let mut cnt = 0u32;
+                for sy in sy0..sy1 {
+                    let s_row = sy * src_stride;
+                    for sx in sx0..sx1 {
+                        sum += u32::from(src[s_row + sx]);
+                        cnt += 1;
+                    }
+                }
+                self.pixels[d_row + (clipped.x + cx) as usize] = (sum / cnt.max(1)) as u8;
+            }
+        }
+    }
+
     /// Extract a tightly packed sub-region into the internal scratch buffer and
     /// push it to the display with the accumulated dirty refresh mode.
     pub fn flush(&mut self, display: &mut dyn Display) -> Result<Option<RefreshReport>> {

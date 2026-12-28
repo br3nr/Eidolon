@@ -122,15 +122,20 @@ fn run_kobo(args: &[String]) -> Result<i32> {
                 .and_then(|bg_db| scan_directory(&books_root_bg, &thumb_dir_bg, &bg_db));
             match &res {
                 Ok(stats) => eprintln!(
-                    "[eidolon] background scan finished in {:.2} s: indexed={}, skipped={}, failed={}",
+                    "[eidolon] background scan finished in {:.2} s: indexed={}, skipped={}, pruned={}, failed={}",
                     t_scan.elapsed().as_secs_f64(),
                     stats.indexed,
                     stats.skipped_unchanged,
+                    stats.pruned,
                     stats.failed
                 ),
                 Err(err) => eprintln!("[eidolon] background scan error: {err:#}"),
             }
-            let _ = scan_tx.send(res.is_ok());
+            let changed = res
+                .as_ref()
+                .map(|s| s.indexed > 0 || s.pruned > 0)
+                .unwrap_or(false);
+            let _ = scan_tx.send(changed);
         });
     }
 
@@ -139,10 +144,15 @@ fn run_kobo(args: &[String]) -> Result<i32> {
 
     let mut last_activity = Instant::now();
     loop {
-        if let Ok(_ok) = scan_rx.try_recv() {
+        if let Ok(changed) = scan_rx.try_recv() {
             app.scanning = false;
             let _ = app.reload_books(&db);
-            app.force_redraw(RefreshMode::PartialGray);
+            let mode = if changed {
+                RefreshMode::FullClear
+            } else {
+                RefreshMode::PartialGray
+            };
+            app.force_redraw(mode);
             let _ = app.render_and_flush(&mut display);
         }
 

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -215,6 +216,39 @@ impl LibraryDb {
         } else {
             Ok(None)
         }
+    }
+
+    /// Remove database rows whose files live under `root` and are no longer in `seen`
+    /// (cleaning up deleted/moved books and their orphaned `.gray8` cover thumbnails).
+    pub fn prune_missing_under(&self, root: &Path, seen: &HashSet<PathBuf>) -> Result<usize> {
+        let mut stmt = self.conn.prepare("SELECT id, path, thumb_path FROM books")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                PathBuf::from(r.get::<_, String>(1)?),
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut to_delete: Vec<(i64, Option<String>)> = Vec::new();
+        for row in rows {
+            let (id, path, thumb) = row?;
+            if path.starts_with(root) && !seen.contains(&path) {
+                to_delete.push((id, thumb));
+            }
+        }
+        drop(stmt);
+        let pruned = to_delete.len();
+        for (id, thumb) in to_delete {
+            let _ = self
+                .conn
+                .execute("DELETE FROM bookmarks WHERE book_id = ?1", params![id]);
+            self.conn
+                .execute("DELETE FROM books WHERE id = ?1", params![id])?;
+            if let Some(tp) = thumb {
+                let _ = std::fs::remove_file(tp);
+            }
+        }
+        Ok(pruned)
     }
 
     pub fn upsert_book(&self, book: &BookRecord) -> Result<i64> {

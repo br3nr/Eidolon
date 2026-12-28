@@ -1,6 +1,6 @@
 //! Filesystem scanner, EPUB metadata/cover parser, and CBZ manga cover extractor.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -18,17 +18,23 @@ use crate::thumb::build_and_cache_thumbnail;
 pub struct ScanStats {
     pub indexed: usize,
     pub skipped_unchanged: usize,
+    pub pruned: usize,
     pub failed: usize,
 }
 
 /// Recursively scan `root` for EPUB, CBZ, PDF, and TXT files, indexing new or
-/// modified entries into `db` and pre-generating raw grayscale cover thumbnails.
+/// modified entries into `db`, pre-generating raw grayscale cover thumbnails,
+/// and pruning rows whose files were removed from `root`.
 pub fn scan_directory(root: &Path, thumb_cache_dir: &Path, db: &LibraryDb) -> Result<ScanStats> {
     let mut stats = ScanStats::default();
     if !root.exists() {
         return Ok(stats);
     }
-    walk_dir(root, thumb_cache_dir, db, &mut stats)?;
+    let mut seen = HashSet::new();
+    walk_dir(root, thumb_cache_dir, db, &mut seen, &mut stats)?;
+    if let Ok(pruned) = db.prune_missing_under(root, &seen) {
+        stats.pruned = pruned;
+    }
     Ok(stats)
 }
 
@@ -36,6 +42,7 @@ fn walk_dir(
     dir: &Path,
     thumb_cache_dir: &Path,
     db: &LibraryDb,
+    seen: &mut HashSet<PathBuf>,
     stats: &mut ScanStats,
 ) -> Result<()> {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -53,7 +60,7 @@ fn walk_dir(
             continue;
         };
         if meta.is_dir() {
-            walk_dir(&path, thumb_cache_dir, db, stats)?;
+            walk_dir(&path, thumb_cache_dir, db, seen, stats)?;
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -62,6 +69,7 @@ fn walk_dir(
         let Some(format) = BookFormat::from_extension(ext) else {
             continue;
         };
+        seen.insert(path.clone());
         let mtime = meta
             .modified()
             .ok()
@@ -108,6 +116,7 @@ fn index_single_file(
     let mut title = fallback_title;
     let mut author = "Unknown Author".to_string();
     let mut cover_bytes: Option<Vec<u8>> = None;
+    let mut epub_is_manga = false;
 
     match format {
         BookFormat::Epub => {
@@ -119,6 +128,7 @@ fn index_single_file(
                     author = a;
                 }
                 cover_bytes = meta.cover_bytes;
+                epub_is_manga = meta.is_manga;
             }
         }
         BookFormat::Cbz => {
@@ -134,7 +144,7 @@ fn index_single_file(
         build_and_cache_thumbnail(&bytes, thumb_cache_dir, &key).ok()
     });
 
-    let shelf = if format == BookFormat::Cbz {
+    let shelf = if format == BookFormat::Cbz || epub_is_manga {
         ShelfKind::Manga.db_tag().to_string()
     } else {
         ShelfKind::Books.db_tag().to_string()
@@ -186,6 +196,7 @@ struct ExtractedEpub {
     title: Option<String>,
     author: Option<String>,
     cover_bytes: Option<Vec<u8>>,
+    is_manga: bool,
 }
 
 fn extract_epub_metadata(path: &Path) -> Result<ExtractedEpub> {
@@ -202,17 +213,18 @@ fn extract_epub_metadata(path: &Path) -> Result<ExtractedEpub> {
         .map(Path::to_path_buf)
         .unwrap_or_default();
     let opf_xml = read_zip_string(&mut zip, &opf_path)?;
-    let (title, author, cover_href) = parse_opf(&opf_xml);
+    let opf = parse_opf(&opf_xml);
 
-    let cover_bytes = cover_href.and_then(|href| {
+    let cover_bytes = opf.cover_href.and_then(|href| {
         let joined = join_zip_path(&opf_dir, &href);
         read_zip_bytes(&mut zip, &joined).ok()
     });
 
     Ok(ExtractedEpub {
-        title,
-        author,
+        title: opf.title,
+        author: opf.author,
         cover_bytes,
+        is_manga: opf.is_manga,
     })
 }
 
@@ -259,16 +271,27 @@ fn parse_container_opf(xml: &str) -> Option<String> {
     None
 }
 
-fn parse_opf(xml: &str) -> (Option<String>, Option<String>, Option<String>) {
+struct ParsedOpf {
+    title: Option<String>,
+    author: Option<String>,
+    cover_href: Option<String>,
+    is_manga: bool,
+}
+
+fn parse_opf(xml: &str) -> ParsedOpf {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
     let mut in_title = false;
     let mut in_creator = false;
+    let mut in_contributor = false;
+    let mut in_subject = false;
+    let mut in_rendition_layout = false;
 
     let mut title: Option<String> = None;
     let mut author: Option<String> = None;
     let mut cover_id: Option<String> = None;
     let mut cover_href_direct: Option<String> = None;
+    let mut is_manga = false;
     let mut manifest: HashMap<String, String> = HashMap::new();
 
     loop {
@@ -280,10 +303,22 @@ fn parse_opf(xml: &str) -> (Option<String>, Option<String>, Option<String>) {
                     in_title = true;
                 } else if local == b"creator" {
                     in_creator = true;
+                } else if local == b"contributor" {
+                    in_contributor = true;
+                } else if local == b"subject" {
+                    in_subject = true;
+                } else if local == b"spine" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"page-progression-direction"
+                            && attr.value.eq_ignore_ascii_case(b"rtl")
+                        {
+                            is_manga = true;
+                        }
+                    }
                 } else if local == b"item" {
                     inspect_manifest_item(&e, &mut manifest, &mut cover_href_direct);
-                } else if local == b"meta" {
-                    inspect_cover_meta(&e, &mut cover_id);
+                } else if local == b"meta" && inspect_meta(&e, &mut cover_id, &mut is_manga) {
+                    in_rendition_layout = true;
                 }
             }
             Ok(Event::Empty(e)) => {
@@ -292,20 +327,31 @@ fn parse_opf(xml: &str) -> (Option<String>, Option<String>, Option<String>) {
                 if local == b"item" {
                     inspect_manifest_item(&e, &mut manifest, &mut cover_href_direct);
                 } else if local == b"meta" {
-                    inspect_cover_meta(&e, &mut cover_id);
+                    inspect_meta(&e, &mut cover_id, &mut is_manga);
                 }
             }
             Ok(Event::Text(t)) => {
+                let text = t.unescape().unwrap_or_default().trim().to_string();
+                if text.is_empty() {
+                    buf.clear();
+                    continue;
+                }
                 if in_title && title.is_none() {
-                    let s = t.unescape().unwrap_or_default().trim().to_string();
-                    if !s.is_empty() {
-                        title = Some(s);
-                    }
+                    title = Some(text);
                 } else if in_creator && author.is_none() {
-                    let s = t.unescape().unwrap_or_default().trim().to_string();
-                    if !s.is_empty() {
-                        author = Some(s);
+                    author = Some(text);
+                } else if in_contributor {
+                    if text.to_ascii_lowercase().contains("kindlecomicconverter") {
+                        is_manga = true;
                     }
+                } else if in_subject {
+                    let low = text.to_ascii_lowercase();
+                    if low.contains("manga") || low.contains("comic") || low.contains("graphic novel")
+                    {
+                        is_manga = true;
+                    }
+                } else if in_rendition_layout && text.eq_ignore_ascii_case("pre-paginated") {
+                    is_manga = true;
                 }
             }
             Ok(Event::End(e)) => {
@@ -315,6 +361,12 @@ fn parse_opf(xml: &str) -> (Option<String>, Option<String>, Option<String>) {
                     in_title = false;
                 } else if local == b"creator" {
                     in_creator = false;
+                } else if local == b"contributor" {
+                    in_contributor = false;
+                } else if local == b"subject" {
+                    in_subject = false;
+                } else if local == b"meta" {
+                    in_rendition_layout = false;
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -325,7 +377,12 @@ fn parse_opf(xml: &str) -> (Option<String>, Option<String>, Option<String>) {
 
     let cover_href = cover_href_direct
         .or_else(|| cover_id.and_then(|id| manifest.get(&id).cloned()));
-    (title, author, cover_href)
+    ParsedOpf {
+        title,
+        author,
+        cover_href,
+        is_manga,
+    }
 }
 
 fn local_name(full: &[u8]) -> &[u8] {
@@ -335,19 +392,38 @@ fn local_name(full: &[u8]) -> &[u8] {
     }
 }
 
-fn inspect_cover_meta(e: &quick_xml::events::BytesStart<'_>, cover_id: &mut Option<String>) {
+/// Inspect `<meta ...>` attributes for cover ID and fixed-layout/comic manga tags.
+/// Returns `true` if this element has `property="rendition:layout"`.
+fn inspect_meta(
+    e: &quick_xml::events::BytesStart<'_>,
+    cover_id: &mut Option<String>,
+    is_manga: &mut bool,
+) -> bool {
     let mut name_val = None;
     let mut content_val = None;
+    let mut prop_val = None;
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
             b"name" => name_val = Some(String::from_utf8_lossy(&attr.value).into_owned()),
             b"content" => content_val = Some(String::from_utf8_lossy(&attr.value).into_owned()),
+            b"property" => prop_val = Some(String::from_utf8_lossy(&attr.value).into_owned()),
             _ => {}
         }
     }
     if name_val.as_deref() == Some("cover") {
-        *cover_id = content_val;
+        *cover_id = content_val.clone();
+    } else if (name_val.as_deref() == Some("fixed-layout")
+        && content_val
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("true")))
+        || (name_val.as_deref() == Some("book-type")
+            && content_val
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case("comic")))
+    {
+        *is_manga = true;
     }
+    prop_val.as_deref() == Some("rendition:layout")
 }
 
 fn inspect_manifest_item(
@@ -423,10 +499,29 @@ mod tests {
             <item id="cover-img" href="images/cover.jpg" media-type="image/jpeg"/>
           </manifest>
         </package>"#;
-        let (title, author, cover) = parse_opf(opf);
-        assert_eq!(title.as_deref(), Some("Hyperion"));
-        assert_eq!(author.as_deref(), Some("Dan Simmons"));
-        assert_eq!(cover.as_deref(), Some("images/cover.jpg"));
+        let opf = parse_opf(opf);
+        assert_eq!(opf.title.as_deref(), Some("Hyperion"));
+        assert_eq!(opf.author.as_deref(), Some("Dan Simmons"));
+        assert_eq!(opf.cover_href.as_deref(), Some("images/cover.jpg"));
+        assert!(!opf.is_manga);
+    }
+
+    #[test]
+    fn classifies_kcc_and_fixed_layout_kepub_as_manga() {
+        let kcc_opf = r#"<?xml version="1.0" encoding="utf-8"?>
+        <package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>One Piece, Vol. 001: Romance Dawn</dc:title>
+            <dc:creator>Eiichiro Oda</dc:creator>
+            <dc:contributor>KindleComicConverter-13.0.4</dc:contributor>
+            <dc:subject>Manga</dc:subject>
+            <meta property="rendition:layout">pre-paginated</meta>
+          </metadata>
+          <spine page-progression-direction="rtl"/>
+        </package>"#;
+        let opf = parse_opf(kcc_opf);
+        assert_eq!(opf.title.as_deref(), Some("One Piece, Vol. 001: Romance Dawn"));
+        assert!(opf.is_manga);
     }
 
     #[test]
@@ -508,6 +603,12 @@ mod tests {
         let manga = all.iter().find(|b| b.format == BookFormat::Cbz).unwrap();
         assert_eq!(manga.shelf, "manga");
         assert!(manga.thumb_path.is_some());
+
+        // Deleting a file on disk must prune it cleanly on the next scan
+        fs::remove_file(&cbz_path).unwrap();
+        let stats3 = scan_directory(&tmp, &cache, &db).unwrap();
+        assert_eq!(stats3.pruned, 1);
+        assert_eq!(db.list(&crate::db::LibraryFilter::default()).unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -301,12 +301,18 @@ fn tab_navigation_uses_grayscale_and_live_ink_polishes_on_pen_up() {
     // Flush the initial boot FullClear frame first.
     app.render_and_flush(&mut display).unwrap();
 
-    // Switching tabs must use PartialGray (16-level grayscale), never 1-bit DU/A2,
-    // so muted nav items, hairlines, graph paper grids, and covers render completely.
+    // Switching tabs and turning Cover Grid pages must use FullClear (16-level flashing
+    // GC16), never 1-bit DU/A2 or non-flashing PartialGray, so dark covers never ghost
+    // behind the next page or tab on Kobo Sage's Sunxi EPDC.
+    app.apply_action(Action::NextPage, &db, &mut display, &mut sys)
+        .unwrap();
+    let page2_flush = app.render_and_flush(&mut display).unwrap().unwrap();
+    assert_eq!(page2_flush.mode, RefreshMode::FullClear);
+
     app.apply_action(Action::SwitchScreen(Screen::Notes), &db, &mut display, &mut sys)
         .unwrap();
     let notes_flush = app.render_and_flush(&mut display).unwrap().unwrap();
-    assert_eq!(notes_flush.mode, RefreshMode::PartialGray);
+    assert_eq!(notes_flush.mode, RefreshMode::FullClear);
 
     // Rapid finger stroke on Notes: coalesces fast moves, then polishes the stroke
     // bounding box with PartialGray on pen-up so Sunxi never leaves 2mm ink gaps.
@@ -332,11 +338,11 @@ fn tab_navigation_uses_grayscale_and_live_ink_polishes_on_pen_up() {
     assert!(flushes.iter().any(|r| r.mode == RefreshMode::PartialGray));
     assert!(flushes.len() < 5, "rapid moves should coalesce instead of flooding EPDC");
 
-    // Returning to Library must also use PartialGray so all book covers render fully.
+    // Returning to Library must use FullClear so all book covers render cleanly with zero ghosting.
     app.apply_action(Action::SwitchScreen(Screen::Library), &db, &mut display, &mut sys)
         .unwrap();
     let lib_flush = app.render_and_flush(&mut display).unwrap().unwrap();
-    assert_eq!(lib_flush.mode, RefreshMode::PartialGray);
+    assert_eq!(lib_flush.mode, RefreshMode::FullClear);
 }
 
 #[test]

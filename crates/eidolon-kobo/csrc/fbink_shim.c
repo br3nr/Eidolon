@@ -110,14 +110,16 @@ int eidolon_fbink_blit_gray8(
     uint8_t mode_code
 ) {
     /*
-     * On Allwinner Sunxi (Kobo Sage), fence BEFORE starting a new update whenever
-     * the prior update was a 1-bit A2/DU stroke or a flashing FullClear. Fencing
-     * *before* the next update instead of *after* FullClear lets the EPDC flash
-     * asynchronously while Eidolon immediately prefetches the next page & handles
-     * input — zero race conditions and ~450 ms faster perceived response!
+     * On Allwinner Sunxi (Kobo Sage), fence BEFORE starting a new update whenever:
+     *  - the prior update was a 1-bit A2/DU stroke or a flashing FullClear, OR
+     *  - the incoming update is a full-screen redraw (prevents two back-to-back
+     *    full-screen blits from merging in the Sunxi EPDC working buffer).
+     * Fencing *before* the next update instead of *after* FullClear still lets
+     * the EPDC flash asynchronously while Eidolon prefetches & handles input.
      */
-    if (g_last_mode_code == 0 || g_last_mode_code == 1 || g_last_mode_code == 3) {
-        if (mode_code >= 2 || g_last_mode_code == 3) {
+    bool is_fullscreen = (width >= 1000 && height >= 1000);
+    if (is_fullscreen || g_last_mode_code == 0 || g_last_mode_code == 1 || g_last_mode_code == 3) {
+        if (is_fullscreen || mode_code >= 2 || g_last_mode_code == 3) {
             fbink_wait_for_complete(fbfd, LAST_MARKER);
         }
     }
