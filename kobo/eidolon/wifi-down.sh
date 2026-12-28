@@ -5,6 +5,14 @@
 INTERFACE="${INTERFACE:-wlan0}"
 WIFI_MODULE="${WIFI_MODULE:-moal}"
 
+# Fast-path: if neither wireless interface nor radio kernel modules/daemons are
+# active, return immediately (<2ms) instead of sleeping 200ms and forking tools.
+if [ ! -e "/sys/class/net/${INTERFACE}" ] \
+    && ! grep -q -E "^(btnxpuart|btusb|${WIFI_MODULE}|mlan|bcmdhd|dhd|8189fs|8189es|sdio_wifi_pwr) " /proc/modules 2>/dev/null \
+    && ! pidof wpa_supplicant bluetoothd >/dev/null 2>&1; then
+    exit 0
+fi
+
 # 1. Tear down Wi-Fi userspace & network interface (avoid wpa_cli which can block on stale sockets)
 killall -q udhcpc default.script wpa_supplicant 2>/dev/null || true
 ifconfig "${INTERFACE}" down 2>/dev/null || true

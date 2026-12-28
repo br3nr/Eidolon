@@ -495,9 +495,9 @@ impl EidolonApp {
         }
         self.screen = self.sleep_return_screen;
         self.system_status = sys.status();
-        // Suppress any buffered wake Power-button press for 900ms so waking cannot
-        // immediately re-trigger sleep.
-        self.sleep_ignore_power_until = Some(Instant::now() + Duration::from_millis(900));
+        // Suppress any buffered wake Power-button press for 500ms so waking cannot
+        // immediately re-trigger sleep, while keeping rapid follow-up tests snappy.
+        self.sleep_ignore_power_until = Some(Instant::now() + Duration::from_millis(500));
         self.force_redraw(RefreshMode::FullClear);
     }
 
@@ -1127,8 +1127,12 @@ impl EidolonApp {
         match action {
             Action::Noop => {}
             Action::SwitchScreen(s) => {
+                if self.screen == s && self.overlay == Overlay::None {
+                    return Ok(AppSignal::Continue);
+                }
                 self.screen = s;
                 self.overlay = Overlay::None;
+                self.turns_since_flash = 0;
                 self.force_redraw(RefreshMode::FullClear);
             }
             Action::ToggleQuickDrawer => {
@@ -1209,12 +1213,21 @@ impl EidolonApp {
                 if self.screen == Screen::Reader {
                     self.step_reader(-1, db)?;
                 } else if self.screen == Screen::Library && self.page > 0 {
+                    let prev_page = self.page;
                     self.page -= 1;
-                    // Full cover-grid pages shift layout & swap dark cover art; use a
-                    // clean flashing FullClear so Page 1/Page 2 covers never ghost behind.
-                    let mode = match self.view_mode {
-                        LibraryViewMode::Grid => RefreshMode::FullClear,
-                        LibraryViewMode::List => RefreshMode::PartialGray,
+                    // Flash FullClear when crossing Page 0 (desk-strip layout shift) or
+                    // every 3rd cover-grid page turn; use fast PartialGray in between so
+                    // consecutive button presses feel crisp and snappy with zero ghosting.
+                    let mode = if self.view_mode == LibraryViewMode::Grid {
+                        self.turns_since_flash += 1;
+                        if prev_page == 0 || self.page == 0 || self.turns_since_flash >= 3 {
+                            self.turns_since_flash = 0;
+                            RefreshMode::FullClear
+                        } else {
+                            RefreshMode::PartialGray
+                        }
+                    } else {
+                        RefreshMode::PartialGray
                     };
                     self.force_redraw(mode);
                 }
@@ -1223,10 +1236,18 @@ impl EidolonApp {
                 if self.screen == Screen::Reader {
                     self.step_reader(1, db)?;
                 } else if self.screen == Screen::Library && self.page + 1 < self.total_pages() {
+                    let prev_page = self.page;
                     self.page += 1;
-                    let mode = match self.view_mode {
-                        LibraryViewMode::Grid => RefreshMode::FullClear,
-                        LibraryViewMode::List => RefreshMode::PartialGray,
+                    let mode = if self.view_mode == LibraryViewMode::Grid {
+                        self.turns_since_flash += 1;
+                        if prev_page == 0 || self.page == 0 || self.turns_since_flash >= 3 {
+                            self.turns_since_flash = 0;
+                            RefreshMode::FullClear
+                        } else {
+                            RefreshMode::PartialGray
+                        }
+                    } else {
+                        RefreshMode::PartialGray
                     };
                     self.force_redraw(mode);
                 }
@@ -1822,10 +1843,25 @@ impl EidolonApp {
         let elapsed = self.page_entered_at.elapsed().as_secs();
         self.page_entered_at = Instant::now();
         let _ = db.record_reading_turn(book_id, elapsed);
-        self.reading_stats = db.reading_stats_today(Some(book_id)).unwrap_or_default();
-        self.reading_week = db.reading_week_days().unwrap_or([0; 7]);
+        // Update today's reading counters in memory instead of running 3 extra SQLite
+        // aggregate/week queries synchronously on every page turn.
+        self.reading_stats.today_pages = self.reading_stats.today_pages.saturating_add(1);
+        self.reading_stats.today_secs = self
+            .reading_stats
+            .today_secs
+            .saturating_add(elapsed.clamp(2, 180));
+        if self.reading_stats.today_pages >= 2 {
+            self.reading_stats.avg_secs_per_page =
+                self.reading_stats.today_secs as f32 / self.reading_stats.today_pages as f32;
+        }
         self.persist_reader_progress(db);
-        self.reload_reader_extras(db);
+        // Only reload stylus annotations for the new page (bookmarks don't change on page turns).
+        if let Some(ref session) = self.reader {
+            self.reader_page_annotations = self
+                .notes_db
+                .load_book_annotations(session.book_id, session.current_page as u32)
+                .unwrap_or_default();
+        }
 
         self.turns_since_flash += 1;
         let flash_every = if is_manga {

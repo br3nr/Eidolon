@@ -222,10 +222,24 @@ impl SystemControl for KoboSystem {
     }
 
     fn request_sleep(&mut self) -> Result<bool> {
-        // 1. Unconditionally power down Wi-Fi & Bluetooth combo chip before suspend
-        //    (Nickel or BT can leave `moal`/`mlan`/BT powered even when `wlan0` is down,
-        //    causing Sunxi's kernel to reject `/sys/power/state` with EPERM).
-        let _ = self.set_wifi(false);
+        // 1. Only run Wi-Fi/BT teardown when a wireless interface or combo module is
+        //    actually loaded (avoids ~250ms shell/usleep latency on every sleep when
+        //    radios are already powered off).
+        let radios_loaded = Path::new("/sys/class/net/wlan0").exists()
+            || fs::read_to_string("/proc/modules")
+                .map(|m| {
+                    m.lines().any(|line| {
+                        let name = line.split_whitespace().next().unwrap_or("");
+                        matches!(
+                            name,
+                            "moal" | "mlan" | "btnxpuart" | "btusb" | "bcmdhd" | "dhd" | "8189fs" | "8189es"
+                        )
+                    })
+                })
+                .unwrap_or(false);
+        if self.status.wifi_enabled || radios_loaded {
+            let _ = self.set_wifi(false);
+        }
 
         // 2. Tell Kobo's NTX/Sunxi kernel to prepare subsystems (touch/EPDC) for deep suspend.
         let has_extended = Path::new("/sys/power/state-extended").exists();
@@ -236,11 +250,13 @@ impl SystemControl for KoboSystem {
             }
         }
 
-        // 3. Sync storage and let power-button release, radio teardown & EPDC settle.
+        // 3. Sync storage and let the sleep-screen FullClear EPDC flush & power-key
+        //    release debounce settle (~550ms instead of 1200ms).
         let _ = Command::new("sync").status();
-        std::thread::sleep(Duration::from_millis(1200));
+        std::thread::sleep(Duration::from_millis(550));
 
-        // 4. Enter suspend-to-RAM (retry up to 3 times if EPDC/IRQ is still settling).
+        // 4. Enter suspend-to-RAM (retry up to 3 times with short 400ms backoff if
+        //    EPDC/IRQ is still settling, so immediate follow-up wakes never stall 3s).
         //    Use SystemTime (RTC-backed) because CLOCK_MONOTONIC pauses during `mem` sleep.
         let mut final_res: std::io::Result<Duration> = Err(std::io::Error::other("not attempted"));
         for attempt in 1..=3 {
@@ -255,7 +271,7 @@ impl SystemControl for KoboSystem {
                         "[eidolon] suspend attempt {attempt}/3 (mem) rejected by kernel: {err}"
                     );
                     if attempt < 3 {
-                        std::thread::sleep(Duration::from_millis(1500));
+                        std::thread::sleep(Duration::from_millis(400));
                     } else {
                         // Fallback: try `standby` if `mem` is blocked (e.g. USB charging)
                         let t_sb = SystemTime::now();
@@ -287,7 +303,10 @@ impl SystemControl for KoboSystem {
                     "[eidolon] suspend resumed cleanly after {:.1}s",
                     elapsed.as_secs_f64()
                 );
-                self.refresh_telemetry();
+                // Mark telemetry stale so the next idle poll refreshes it lazily
+                // instead of blocking wake-up with synchronous PMIC sysfs reads.
+                self.last_battery_poll.set(None);
+                self.last_usb_poll.set(None);
                 // Only treat as a real user wake if we actually stayed suspended >= 1s;
                 // otherwise stay safely on the Sleep lock screen until Power is pressed.
                 Ok(elapsed >= Duration::from_secs(1))

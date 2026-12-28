@@ -107,19 +107,24 @@ else
             fi
         fi
 
-        usleep 500000 2>/dev/null || sleep 1
+        usleep 200000 2>/dev/null || sleep 1
     done
 
     sync
     rmmod "${MODULE_USED}" >> "${LOG}" 2>&1 || true
-    sleep 1
+    usleep 150000 2>/dev/null || true
 fi
 
-# Repair any minor FAT dirty bits and remount /mnt/onboard cleanly
-dosfsck -a -w "${PARTITION}" >> "${LOG}" 2>&1 || true
+# Remount /mnt/onboard immediately when clean (fast ~1s return on unplug);
+# only fall back to dosfsck if the initial mount fails (avoids 10-15s full FAT scans).
 MOUNT_ARGS="noatime,nodiratime,shortname=mixed,utf8"
-mount -t vfat -o "${MOUNT_ARGS},tz=UTC" "${PARTITION}" /mnt/onboard >> "${LOG}" 2>&1 || \
-    mount -t vfat -o "${MOUNT_ARGS}" "${PARTITION}" /mnt/onboard >> "${LOG}" 2>&1
+if ! (mount -t vfat -o "${MOUNT_ARGS},tz=UTC" "${PARTITION}" /mnt/onboard >> "${LOG}" 2>&1 || \
+      mount -t vfat -o "${MOUNT_ARGS}" "${PARTITION}" /mnt/onboard >> "${LOG}" 2>&1); then
+    echo "[usbms] initial remount failed; running dosfsck repair..." >> "${LOG}"
+    dosfsck -a -w "${PARTITION}" >> "${LOG}" 2>&1 || true
+    mount -t vfat -o "${MOUNT_ARGS},tz=UTC" "${PARTITION}" /mnt/onboard >> "${LOG}" 2>&1 || \
+        mount -t vfat -o "${MOUNT_ARGS}" "${PARTITION}" /mnt/onboard >> "${LOG}" 2>&1
+fi
 
 if [ -e "/dev/mmcblk1p1" ] && [ -d "/mnt/sd" ]; then
     mount -t vfat -o "${MOUNT_ARGS},tz=UTC" /dev/mmcblk1p1 /mnt/sd >> "${LOG}" 2>&1 || \
