@@ -86,12 +86,13 @@ pub fn render_app(app: &mut EidolonApp, mode: RefreshMode) {
 fn draw_folio_header(app: &mut EidolonApp) {
     let w = app.canvas.width() as i32;
 
-    // Quiet serif masthead
+    // Quiet serif masthead — optically centered on the same y=54.5 axis as the
+    // nav links, clock, battery, and Controls trigger.
     app.atlas.draw_text_ex(
         &mut app.canvas,
         "Eidolon",
         MARGIN_X,
-        28,
+        38,
         SERIF,
         FontWeight::Bold,
         44.0,
@@ -104,7 +105,7 @@ fn draw_folio_header(app: &mut EidolonApp) {
             &mut app.canvas,
             "indexing…",
             MARGIN_X + 186,
-            45,
+            48,
             SERIF,
             FontWeight::Italic,
             23.0,
