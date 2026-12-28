@@ -880,8 +880,16 @@ def convert_single_job(
             str(stage_dir),
         ]
 
+        kcc_tmp_dir = tmp_root_p / "kcc_tmp"
+        kcc_tmp_dir.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
         env["QT_QPA_PLATFORM"] = "offscreen"
+        # Isolate TMPDIR per KCC invocation: KCC cleans up `KCC-*` inside TMPDIR on
+        # startup, so sharing the global /var/folders TMPDIR across workers deletes
+        # sibling workers' active temp workspaces!
+        env["TMPDIR"] = str(kcc_tmp_dir)
+        env["TEMP"] = str(kcc_tmp_dir)
+        env["TMP"] = str(kcc_tmp_dir)
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "unknown error").strip().splitlines()[-4:]
@@ -890,6 +898,18 @@ def convert_single_job(
         produced = list(kcc_out_dir.glob("*.kepub.epub")) or list(kcc_out_dir.glob("*.epub"))
         if not produced:
             return (job.volume_num, "FAILED: KCC produced no .kepub.epub output", time.monotonic() - t0, None)
+
+        # Sanity-check output has at least as many images as staged input pages (minus ComicInfo)
+        src_img_count = sum(1 for p in stage_dir.iterdir() if p.suffix.lower() in IMAGE_EXTS)
+        with zipfile.ZipFile(produced[0], "r") as zchk:
+            out_img_count = sum(1 for n in zchk.namelist() if n.startswith("OEBPS/Images/"))
+        if out_img_count < max(10, int(src_img_count * 0.8)):
+            return (
+                job.volume_num,
+                f"FAILED: truncated output ({out_img_count} imgs vs {src_img_count} input pages)",
+                time.monotonic() - t0,
+                None,
+            )
 
         out_series_dir.mkdir(parents=True, exist_ok=True)
         shutil.move(str(produced[0]), str(final_path))
@@ -921,7 +941,7 @@ def main() -> int:
     )
     ap.add_argument("--profile", default="KoS", help="KCC device profile (default: KoS = Kobo Sage 1440x1920)")
     ap.add_argument("--jpeg-quality", type=int, default=75, help="MozJPEG quality 1-95 (default: 75 — crisp e-ink sweet spot)")
-    ap.add_argument("--workers", type=int, default=4, help="Parallel KCC worker processes (default: 4)")
+    ap.add_argument("--workers", type=int, default=2, help="Parallel KCC worker processes (default: 2; KCC also parallelizes internally)")
     ap.add_argument("--only", type=str, default=None, help="Comma-separated volume numbers or ranges (e.g. 1,2,112-115)")
     ap.add_argument("--no-bundle", action="store_true", help="Skip bundling loose post-volume chapters")
     ap.add_argument("--refresh-meta", action="store_true", help="Force re-fetching metadata from APIs")
