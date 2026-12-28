@@ -406,7 +406,7 @@ fn draw_home(app: &mut EidolonApp) {
 
     let meta_x = MARGIN_X + day_w + 26;
     let mon_yr = format!("{} {}", date.month_full, date.year);
-    app.atlas.draw_text_ex(
+    let mon_w = app.atlas.draw_text_ex(
         &mut app.canvas,
         &mon_yr,
         meta_x,
@@ -417,6 +417,7 @@ fn draw_home(app: &mut EidolonApp) {
         theme::SLATE,
         TextAlign::Left,
     );
+    draw_moon_phase(&mut app.canvas, meta_x + mon_w + 24, top_y + 22, 9);
     app.atlas.draw_text_ex(
         &mut app.canvas,
         date.weekday_full,
@@ -770,6 +771,34 @@ fn draw_home(app: &mut EidolonApp) {
         ),
         action: Action::OpenShelfFromHome(ShelfKind::Books),
     });
+
+    // Quiet rotating daily public-domain literary note resting in the open bottom margin
+    let (quote_text, quote_author) = daily_literary_quote(date.day_of_year);
+    let quote_y = (app.canvas.height() as i32 - 158).max(foot_y + 84);
+    app.atlas.draw_text_wrapped_ex(
+        &mut app.canvas,
+        quote_text,
+        MARGIN_X,
+        quote_y,
+        (w - MARGIN_X * 2 - 220).max(500),
+        32,
+        2,
+        SERIF,
+        FontWeight::Italic,
+        21.0,
+        theme::GRAPHITE,
+    );
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        &format!("— {quote_author}"),
+        w - MARGIN_X,
+        quote_y + 2,
+        SERIF,
+        FontWeight::Regular,
+        19.0,
+        theme::GRAPHITE,
+        TextAlign::Right,
+    );
 }
 
 /// 5-tier e-ink archival ink palette (`(fill, border)`) for Reading Log cells.
@@ -1720,7 +1749,7 @@ fn draw_controls_sheet(app: &mut EidolonApp) {
         &mut app.hits,
         Rect::new(sheet.x + pad + (bw as i32 + gap) * 2, row2_y, bw, bh),
         "Rest / Sleep",
-        ButtonStyle::Ink,
+        ButtonStyle::Hairline,
         21.0,
         Action::Sleep,
     );
@@ -2316,6 +2345,13 @@ fn draw_daylog_annotations(canvas: &mut eidolon_gfx::Canvas, atlas: &mut eidolon
         theme::GRAPHITE,
         TextAlign::Right,
     );
+    // Three quiet hairline check squares in the top focus margin
+    for i in 0..3 {
+        let cy = rect.y + 56 + i * 24;
+        if cy + 14 < focus_y - 4 {
+            canvas.stroke_rect(Rect::new(rect.x + 24, cy, 13, 13), 1, theme::HAIRLINE);
+        }
+    }
 
     let mut hour = 6u32;
     let mut ty = focus_y + step * 2;
@@ -2901,15 +2937,15 @@ fn draw_sleep_screen(app: &mut EidolonApp) {
         theme::GRAPHITE,
     );
 
-    // Top almanac date header
+    // Top almanac date header + subtle astronomical moon phase glyph
     let top_date = format!(
         "{}, {} {} {}",
         date.weekday_full, date.day, date.month_full, date.year
     );
-    app.atlas.draw_text_ex(
+    let date_w = app.atlas.draw_text_ex(
         &mut app.canvas,
         &top_date,
-        w / 2,
+        w / 2 - 14,
         100,
         SERIF,
         FontWeight::Italic,
@@ -2917,6 +2953,7 @@ fn draw_sleep_screen(app: &mut EidolonApp) {
         theme::GRAPHITE,
         TextAlign::Center,
     );
+    draw_moon_phase(&mut app.canvas, w / 2 + date_w / 2 + 12, 113, 9);
     ui::rule(&mut app.canvas, w / 2 - 90, 142, 180);
 
     if style == SleepStyle::FramedCover {
@@ -3177,8 +3214,8 @@ fn draw_reader_hud(app: &mut EidolonApp) {
         &mut app.canvas,
         &mut app.atlas,
         &mut app.hits,
-        Rect::new(36, 24, 168, 60),
-        "‹ Library",
+        Rect::new(36, 24, 148, 60),
+        "‹ Back",
         ButtonStyle::Hairline,
         23.0,
         Action::CloseReader,
@@ -3204,7 +3241,7 @@ fn draw_reader_hud(app: &mut EidolonApp) {
         &mut app.hits,
         toc_r,
         "Contents",
-        ButtonStyle::Ink,
+        ButtonStyle::Hairline,
         22.0,
         Action::OpenReaderToc,
     );
@@ -4050,6 +4087,7 @@ fn local_time_hhmm() -> String {
 
 struct AlmanacDate {
     day: u32,
+    day_of_year: u32,
     month_short: &'static str,
     month_full: &'static str,
     weekday_short: &'static str,
@@ -4094,6 +4132,7 @@ fn local_almanac_date() -> AlmanacDate {
             let w = (tm.tm_wday as usize).min(6);
             return AlmanacDate {
                 day: tm.tm_mday.max(1) as u32,
+                day_of_year: tm.tm_yday.max(0) as u32,
                 month_short: MONTHS[m],
                 month_full: MONTHS_FULL[m],
                 weekday_short: WDAYS_SHORT[w],
@@ -4104,10 +4143,98 @@ fn local_almanac_date() -> AlmanacDate {
     }
     AlmanacDate {
         day: 1,
+        day_of_year: 0,
         month_short: "JAN",
         month_full: "January",
         weekday_short: "THU",
         weekday_full: "Thursday",
         year: 2026,
     }
+}
+
+/// Current astronomical lunar phase fraction in `[0.0, 1.0)`:
+/// `0.0` = New Moon, `0.25` = First Quarter, `0.5` = Full Moon, `0.75` = Last Quarter.
+fn lunar_phase_fraction() -> f64 {
+    const REF_NEW_MOON_UNIX: f64 = 947_182_440.0; // 2000-01-06 18:14 UTC
+    const SYNODIC_MONTH_SECS: f64 = 29.530_588_67 * 86_400.0;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(REF_NEW_MOON_UNIX);
+    ((now - REF_NEW_MOON_UNIX) / SYNODIC_MONTH_SECS).rem_euclid(1.0)
+}
+
+/// Draw a crisp, small e-ink moon phase disc centered at `(cx, cy)` with radius `r`.
+/// Lit surface is white paper; shadowed side is charcoal ink; ring is 1px graphite.
+fn draw_moon_phase(canvas: &mut eidolon_gfx::Canvas, cx: i32, cy: i32, r: i32) {
+    let phase = lunar_phase_fraction();
+    let waxing = phase < 0.5;
+    let cos_p = (phase * std::f64::consts::TAU).cos();
+    let rf = f64::from(r);
+    let r2 = rf * rf;
+    let inner_r2 = (rf - 1.15).max(0.0).powi(2);
+
+    for dy in -r..=r {
+        let dyf = f64::from(dy);
+        let max_x_sq = r2 - dyf * dyf;
+        if max_x_sq < 0.0 {
+            continue;
+        }
+        let max_x = max_x_sq.sqrt();
+        // Exact ellipse terminator x-coordinate on this scanline
+        let term_x = cos_p * max_x;
+        let x_lim = max_x.ceil() as i32;
+        for dx in -x_lim..=x_lim {
+            let dxf = f64::from(dx);
+            let dist2 = dxf * dxf + dyf * dyf;
+            if dist2 > r2 {
+                continue;
+            }
+            if dist2 >= inner_r2 {
+                canvas.set_pixel(cx + dx, cy + dy, theme::SLATE);
+            } else {
+                let lit = if waxing { dxf >= term_x } else { dxf <= -term_x };
+                canvas.set_pixel(
+                    cx + dx,
+                    cy + dy,
+                    if lit { theme::PAPER } else { theme::CHARCOAL },
+                );
+            }
+        }
+    }
+}
+
+/// Quiet daily public-domain philosophical and literary lines rotated by day of year.
+fn daily_literary_quote(day_of_year: u32) -> (&'static str, &'static str) {
+    const QUOTES: &[(&str, &str)] = &[
+        ("“The happiness of your life depends upon the quality of your thoughts.”", "Marcus Aurelius"),
+        ("“To read well, that is, to read true books in a true spirit, is a noble exercise.”", "Henry David Thoreau"),
+        ("“We suffer more often in imagination than in reality.”", "Seneca"),
+        ("“It is not what happens to you, but how you react to it that matters.”", "Epictetus"),
+        ("“We are what we repeatedly do. Excellence, then, is not an act, but a habit.”", "Aristotle"),
+        ("“All of humanity’s problems stem from man’s inability to sit quietly in a room alone.”", "Blaise Pascal"),
+        ("“The soul becomes dyed with the color of its thoughts.”", "Marcus Aurelius"),
+        ("“No man ever steps in the same river twice.”", "Heraclitus"),
+        ("“A room without books is like a body without a soul.”", "Cicero"),
+        ("“To be awake is to be alive.”", "Henry David Thoreau"),
+        ("“He who fears he shall suffer, already suffers what he fears.”", "Michel de Montaigne"),
+        ("“Waste no more time arguing about what a good man should be. Be one.”", "Marcus Aurelius"),
+        ("“Luck is what happens when preparation meets opportunity.”", "Seneca"),
+        ("“First say to yourself what you would be; and then do what you have to do.”", "Epictetus"),
+        ("“Knowing yourself is the beginning of all wisdom.”", "Aristotle"),
+        ("“Nothing is more certain than that our reading shapes our quiet hours.”", "Michel de Montaigne"),
+        ("“Dwell on the beauty of life. Watch the stars, and see yourself running with them.”", "Marcus Aurelius"),
+        ("“It is not that we have a short time to live, but that we waste a lot of it.”", "Seneca"),
+        ("“Wealth consists not in having great possessions, but in having few wants.”", "Epictetus"),
+        ("“Nature does not hurry, yet everything is accomplished.”", "Lao Tzu"),
+        ("“The mind is not a vessel to be filled, but a fire to be kindled.”", "Plutarch"),
+        ("“You have power over your mind — not outside events. Realize this, and you will find strength.”", "Marcus Aurelius"),
+        ("“Books are the treasured wealth of the world and the fit inheritance of generations.”", "Henry David Thoreau"),
+        ("“No great thing is created suddenly.”", "Epictetus"),
+        ("“All things excellent are as difficult as they are rare.”", "Baruch Spinoza"),
+        ("“Character is destiny.”", "Heraclitus"),
+        ("“Begin at once to live, and count each separate day as a separate life.”", "Seneca"),
+        ("“Live in each season as it passes; breathe the air, drink the drink, taste the fruit.”", "Henry David Thoreau"),
+    ];
+    QUOTES[(day_of_year as usize) % QUOTES.len()]
 }

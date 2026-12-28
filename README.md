@@ -79,5 +79,5 @@ Additional notes live in [docs/hardware-sage.md](docs/hardware-sage.md), [docs/e
 ## Colophon
 
 Built for the Kobo Sage (`N778`, `1440×1920`, 300 PPI Carta 1200).
-Display driving via [FBInk](https://github.com/NiLuJe/FBInk). Set in Newsreader, Atkinson Hyperlegible, and IBM Plex Mono.
+Display driving via [FBInk](https://github.com/NiLuJe/FBInk). Set in Newsreader and Atkinson Hyperlegible.
 Licensed under MIT.

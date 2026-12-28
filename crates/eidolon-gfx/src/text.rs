@@ -2,7 +2,6 @@
 //! - **Newsreader** (`FontFamily::Serif` — Regular, SemiBold, Italic) for fine
 //!   editorial typography, book titles, journal headers, and EPUB body prose
 //! - **Atkinson Hyperlegible** (`FontFamily::Sans` — Regular, Bold) for calm UI labels
-//! - **JetBrains Mono** (`FontFamily::Mono` — Regular, Bold) for quiet tabular numerals
 
 use std::collections::HashMap;
 
@@ -15,8 +14,6 @@ const SERIF_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Newsreader-SemiB
 const SERIF_ITALIC: &[u8] = include_bytes!("../../../assets/fonts/Newsreader-Italic.ttf");
 const SANS_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/AtkinsonHyperlegible-Regular.ttf");
 const SANS_BOLD: &[u8] = include_bytes!("../../../assets/fonts/AtkinsonHyperlegible-Bold.ttf");
-const MONO_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
-const MONO_BOLD: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Bold.ttf");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontFamily {
@@ -60,8 +57,6 @@ pub struct FontAtlas {
     serif_italic: Font,
     sans_regular: Font,
     sans_bold: Font,
-    mono_regular: Font,
-    mono_bold: Font,
     custom_fonts: Vec<CustomFontEntry>,
     cache: HashMap<(FontFamily, FontWeight, u16, char), CachedGlyph>,
 }
@@ -84,18 +79,12 @@ impl FontAtlas {
             .expect("embedded AtkinsonHyperlegible-Regular.ttf is valid");
         let sans_bold = Font::from_bytes(SANS_BOLD, FontSettings::default())
             .expect("embedded AtkinsonHyperlegible-Bold.ttf is valid");
-        let mono_regular = Font::from_bytes(MONO_REGULAR, FontSettings::default())
-            .expect("embedded JetBrainsMono-Regular.ttf is valid");
-        let mono_bold = Font::from_bytes(MONO_BOLD, FontSettings::default())
-            .expect("embedded JetBrainsMono-Bold.ttf is valid");
         Self {
             serif_regular,
             serif_bold,
             serif_italic,
             sans_regular,
             sans_bold,
-            mono_regular,
-            mono_bold,
             custom_fonts: Vec::new(),
             cache: HashMap::with_capacity(1536),
         }
@@ -195,10 +184,8 @@ impl FontAtlas {
             (FontFamily::Serif, FontWeight::Regular) => &self.serif_regular,
             (FontFamily::Serif, FontWeight::Bold) => &self.serif_bold,
             (FontFamily::Serif, FontWeight::Italic) => &self.serif_italic,
-            (FontFamily::Sans, FontWeight::Bold) => &self.sans_bold,
-            (FontFamily::Sans, _) => &self.sans_regular,
-            (FontFamily::Mono, FontWeight::Bold) => &self.mono_bold,
-            (FontFamily::Mono, _) => &self.mono_regular,
+            (FontFamily::Sans | FontFamily::Mono, FontWeight::Bold) => &self.sans_bold,
+            (FontFamily::Sans | FontFamily::Mono, _) => &self.sans_regular,
             (FontFamily::Custom(idx), _) => self
                 .custom_fonts
                 .get(idx)
