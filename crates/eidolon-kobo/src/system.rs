@@ -15,6 +15,9 @@ pub struct KoboSystem {
     white_led: Option<PathBuf>,
     warmth_mixer: Option<PathBuf>,
     warmth_is_0_to_10: bool,
+    /// Saved pre-sleep brightness so `request_sleep()` can illuminate the frontlight
+    /// the instant the kernel exits `mem` suspend — BEFORE `state-extended=0` runs.
+    last_nonzero_brightness: u8,
     /// Cache battery/charging PMIC I2C reads for 30s to avoid waking the PMIC bus on idle polls.
     cached_battery: Cell<u8>,
     cached_charging: Cell<bool>,
@@ -50,6 +53,7 @@ impl KoboSystem {
             white_led,
             warmth_mixer,
             warmth_is_0_to_10,
+            last_nonzero_brightness: 35,
             cached_battery: Cell::new(100),
             cached_charging: Cell::new(false),
             last_battery_poll: Cell::new(None),
@@ -91,6 +95,9 @@ impl KoboSystem {
             .and_then(|s| s.trim().parse::<u8>().ok())
         {
             self.status.frontlight_brightness = b.min(100);
+            if self.status.frontlight_brightness > 0 {
+                self.last_nonzero_brightness = self.status.frontlight_brightness;
+            }
         }
 
         if let Some(w_raw) = self
@@ -171,6 +178,12 @@ impl SystemControl for KoboSystem {
     fn set_frontlight(&mut self, brightness: u8, warmth: u8) -> Result<()> {
         let b = brightness.min(100);
         let w = warmth.min(100);
+        if b > 0 {
+            self.last_nonzero_brightness = b;
+        }
+        if self.status.frontlight_brightness == b && self.status.frontlight_warmth == w {
+            return Ok(());
+        }
         self.status.frontlight_brightness = b;
         self.status.frontlight_warmth = w;
         self.write_frontlight_raw(b, w);
@@ -292,24 +305,39 @@ impl SystemControl for KoboSystem {
             }
         }
 
-        // 5. Always clear state-extended on resume or error.
+        // 5. On a real wake (>= 1s asleep), snap the frontlight back ON *immediately*
+        //    before clearing `state-extended=0` (which blocks ~250-350ms waking the Elan
+        //    touch controller), so the screen illuminates the instant the CPU resumes!
+        let woke_real = matches!(&final_res, Ok(elapsed) if *elapsed >= Duration::from_secs(1));
+        if woke_real && self.last_nonzero_brightness > 0 {
+            self.status.frontlight_brightness = self.last_nonzero_brightness;
+            self.write_frontlight_raw(self.last_nonzero_brightness, self.status.frontlight_warmth);
+        }
+
+        // 6. Always clear state-extended on resume or error.
+        let t_ext = Instant::now();
         if has_extended {
             let _ = fs::write("/sys/power/state-extended", "0\n");
         }
+        let ext_ms = t_ext.elapsed().as_millis();
 
         match final_res {
             Ok(elapsed) => {
                 eprintln!(
-                    "[eidolon] suspend resumed cleanly after {:.1}s",
-                    elapsed.as_secs_f64()
+                    "[eidolon] suspend resumed cleanly after {:.1}s (state-extended=0 took {}ms)",
+                    elapsed.as_secs_f64(),
+                    ext_ms
                 );
-                // Mark telemetry stale so the next idle poll refreshes it lazily
-                // instead of blocking wake-up with synchronous PMIC sysfs reads.
-                self.last_battery_poll.set(None);
-                self.last_usb_poll.set(None);
+                // Defer PMIC/USB sysfs refresh by ~2s so wake_from_sleep() renders
+                // immediately without stalling on synchronous BD71828 I2C reads.
+                let now = Instant::now();
+                self.last_battery_poll
+                    .set(now.checked_sub(Duration::from_secs(28)));
+                self.last_usb_poll
+                    .set(now.checked_sub(Duration::from_secs(1)));
                 // Only treat as a real user wake if we actually stayed suspended >= 1s;
                 // otherwise stay safely on the Sleep lock screen until Power is pressed.
-                Ok(elapsed >= Duration::from_secs(1))
+                Ok(woke_real)
             }
             Err(err) => {
                 eprintln!(

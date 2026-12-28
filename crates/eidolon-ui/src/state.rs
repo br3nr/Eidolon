@@ -471,7 +471,7 @@ impl EidolonApp {
         }
         let warmth = self.system_status.frontlight_warmth;
         let _ = sys.set_frontlight(0, warmth);
-        self.system_status = sys.status();
+        self.system_status.frontlight_brightness = 0;
 
         self.overlay = Overlay::None;
         self.screen = Screen::Sleep;
@@ -492,13 +492,16 @@ impl EidolonApp {
         if let Some(prev_b) = self.sleep_saved_brightness.take() {
             let warmth = self.system_status.frontlight_warmth;
             let _ = sys.set_frontlight(prev_b, warmth);
+            self.system_status.frontlight_brightness = prev_b;
         }
         self.screen = self.sleep_return_screen;
-        self.system_status = sys.status();
         // Suppress any buffered wake Power-button press for 500ms so waking cannot
         // immediately re-trigger sleep, while keeping rapid follow-up tests snappy.
         self.sleep_ignore_power_until = Some(Instant::now() + Duration::from_millis(500));
-        self.force_redraw(RefreshMode::FullClear);
+        // The Sleep screen is 98% clean white paper with thin hairlines, so waking with
+        // 16-level non-flashing PartialGray (~220ms) instead of FullClear (~500ms) feels
+        // crisp and instantaneous without a jarring full-black flash.
+        self.force_redraw(RefreshMode::PartialGray);
     }
 
     pub fn items_per_page(&self) -> usize {
