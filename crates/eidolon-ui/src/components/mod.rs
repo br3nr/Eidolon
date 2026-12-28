@@ -288,10 +288,10 @@ pub fn slider_row(
         canvas,
         &format!("{value}%"),
         x + width,
-        y + 4,
-        theme::NUM,
+        y + 3,
+        theme::SERIF,
         FontWeight::Regular,
-        22.0,
+        24.0,
         theme::SLATE,
         TextAlign::Right,
     );
