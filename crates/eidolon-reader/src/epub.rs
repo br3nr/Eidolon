@@ -315,24 +315,34 @@ pub fn parse_markdown_like(title: &str, author: &str, content: &str) -> ParsedTe
     }
 }
 
-/// Built-in rich multi-chapter demo book for simulator runs & testing.
+/// Built-in public-domain sample text (Henry David Thoreau, *Walden*, 1854)
+/// used for headless simulator snapshots and unit tests.
 pub fn build_demo_text_book(title: &str, author: &str) -> ParsedTextBook {
-    let text = format!(
-        "# Chapter I: Prelude on E-Ink\n\n\
-         {title} opens across a crisp 300 PPI Carta 1200 surface. Every pixel is rendered directly into an 8-bit grayscale framebuffer by Eidolon's native Rust engine without a single webview, Qt widget, or background telemetry daemon standing in the way.\n\n\
-         > Speed on e-ink is never an accident — it is the discipline of updating only what changed with the fastest waveform the eye will accept.\n\n\
-         When you press the Kobo Sage's physical page-turn button, page N+1 is already rasterized in RAM on a background thread. Turning a page becomes a direct memory copy and a single Allwinner Sunxi EPDC partial update.\n\n\
-         ---\n\n\
-         ## The Calm of Paper & Ink\n\n\
-         Every surface in Eidolon is designed like a fine printed notebook: generous white paper margins, 1px graphite hairlines, quiet Newsreader serif prose, and zero heavy dashboard chrome competing with the page.\n\n\
-         No rounded-corner anti-aliasing haze. No murky gray gradients in toolbars. Just crisp ink on paper, ready to respond the instant your thumb clicks.\n\n\
-         # Chapter II: Lookahead Architecture\n\n\
-         Stock e-reader frameworks re-layout CSS, garbage-collect scripting runtimes, and redraw entire full-screen layers on every tap. By contrast, Eidolon tracks exact dirty rectangles and routes each interaction to its ideal waveform: A2 for live stylus ink and keyboard presses, DU for menu taps, GL16 for crisp text turns, and GC16 only when clearing accumulated ghosting.\n\n\
-         For manga volumes in CBZ archives, the embedded KCC-style pipeline automatically crops white scanner margins, detects landscape double-page spreads, splits them in right-to-left reading order, applies a fast lookup-table gamma curve for deep black linework, scales cleanly to 1440x1920, and dithers down to the exact 16-level e-ink palette.\n\n\
-         # Chapter III: Owning Your Library\n\n\
-         All metadata, reading positions, cover thumbnails, vector stylus notebooks, and catalog provider subscriptions live in local SQLite databases right on your device. No cloud lock-in, no store banners, and instant cold boot from NickelMenu."
-    );
-    parse_markdown_like(title, author, &text)
+    let text = "\
+# I. Reading
+
+With a little more deliberation in the choice of their pursuits, all men would perhaps become essentially students and observers, for certainly their nature and destiny are interesting to all alike. In accumulating property for ourselves or our posterity, in founding a family or a state, or acquiring fame even, we are mortal; but in dealing with truth we are immortal, and need fear no change nor accident.
+
+> Books are the treasured wealth of the world and the fit inheritance of generations and nations.
+
+To read well, that is, to read true books in a true spirit, is a noble exercise, and one that will task the reader more than any exercise which the customs of the day esteem. It requires a training such as the athletes underwent, the steady intention almost of the whole life to this object. Books must be read as deliberately and reservedly as they were written.
+
+---
+
+## On Quiet Hours
+
+The student may read Homer or Aeschylus in the Greek without danger of dissipation or luxuriousness, for it implies that he in some measure emulate their heroes, and consecrate morning hours to their pages. The heroic books, even if printed in the character of our mother tongue, will always be in a language dead to degenerate times; and we must laboriously seek the meaning of each word and line.
+
+# II. Solitude
+
+This is a delicious evening, when the whole body is one sense, and imbibes delight through every pore. I go and come with a strange liberty in Nature, a part of herself. As I walk along the stony shore of the pond in my shirt-sleeves, though it is cool as well as cloudy and windy, and I see nothing special to attract me, all the elements are unusually congenial to me.
+
+The bullfrogs trump to usher in the night, and the note of the whippoorwill is borne on the rippling wind from over the water. Sympathy with the fluttering alder and poplar leaves almost takes away my breath; yet, like the lake, my serenity is rippled but not ruffled.
+
+# III. Where I Lived
+
+Morning is when I am awake and there is a dawn in me. Moral reform is the effort to throw off sleep. Why is it that men give so poor an account of their day if they have not been slumbering? The millions are awake enough for physical labor; but only one in a million is awake enough for effective intellectual exertion, only one in a hundred millions to a poetic or divine life. To be awake is to be alive.";
+    parse_markdown_like(title, author, text)
 }
 
 fn read_zip_string(zip: &mut ZipArchive<File>, name: &str) -> Result<String> {

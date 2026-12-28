@@ -772,7 +772,7 @@ fn draw_home(app: &mut EidolonApp) {
     let sec3_y = sec3_rule_y + 26;
     app.atlas.draw_text_ex(
         &mut app.canvas,
-        "UP NEXT ON YOUR SHELF",
+        "ON YOUR SHELF",
         MARGIN_X,
         sec3_y,
         NUM,
@@ -846,7 +846,7 @@ fn draw_home(app: &mut EidolonApp) {
     // Right bottom block: Notebook Card + Quick Shelf Tiles + Quick Actions
     app.atlas.draw_text_ex(
         &mut app.canvas,
-        "STUDIO & QUICK JUMP",
+        "NOTEBOOK & SHELVES",
         side_x,
         sec3_y,
         NUM,
@@ -1052,7 +1052,7 @@ fn draw_home(app: &mut EidolonApp) {
     let foot_y = h - 78;
     ui::rule(&mut app.canvas, MARGIN_X, foot_y - 20, usable_w);
     let colophon = format!(
-        "Eidolon  ·  {} books  ·  {} manga  ·  verified dwell filter active",
+        "Eidolon  ·  {} books  ·  {} manga",
         summary.books_count, summary.manga_count
     );
     app.atlas.draw_text_ex(
@@ -1101,7 +1101,7 @@ fn draw_reading_heatmap(app: &mut EidolonApp, top_y: i32, usable_w: u32) -> i32 
     );
     app.atlas.draw_text_ex(
         &mut app.canvas,
-        "Darker ink = more verified reading minutes (flicks filtered out)",
+        "Daily reading time",
         MARGIN_X + 220,
         top_y + 4,
         SERIF,
@@ -2174,9 +2174,14 @@ fn draw_book_detail(app: &mut EidolonApp, idx: usize) {
     let rule_y = author_y + 54;
     ui::double_rule(&mut app.canvas, tx, rule_y, tw as u32);
 
+    let shelf_label = if book.shelf == "manga" {
+        "Manga".to_string()
+    } else {
+        "Books".to_string()
+    };
     let details = [
-        ("Format", book.format.as_str().to_ascii_lowercase()),
-        ("Shelf", book.shelf.clone()),
+        ("Format", book.format.as_str().to_string()),
+        ("Shelf", shelf_label),
         (
             "Progress",
             format!(
@@ -4208,7 +4213,7 @@ fn draw_usb_prompt(app: &mut EidolonApp) {
     );
     app.atlas.draw_text_wrapped_ex(
         &mut app.canvas,
-        "Connect your Kobo Sage over USB to manage books or deploy updates. Eidolon will resume automatically once you eject and unplug.",
+        "Connect to your computer over USB to manage books and notes. Eidolon resumes automatically once you eject.",
         sheet.x + pad,
         sheet.y + 142,
         sheet.w as i32 - pad * 2,
