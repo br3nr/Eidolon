@@ -6,8 +6,9 @@ pub mod scanner;
 pub mod thumb;
 
 pub use db::{
-    BookFormat, BookRecord, BookmarkRecord, LibraryDb, LibraryFilter, ReadingStats, ShelfKind,
-    SortOrder,
+    civil_from_days, current_day_key, days_from_civil, weekday_from_day_key, BookFormat,
+    BookRecord, BookmarkRecord, LibraryDb, LibraryFilter, LibrarySummary, ReadingDay,
+    ReadingHeatmap, ReadingStats, ShelfKind, SortOrder,
 };
 pub use scanner::{
     extract_book_cover_bytes, infer_series_from_title_and_path, scan_directory, simple_hash_key,

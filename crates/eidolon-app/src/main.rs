@@ -354,6 +354,42 @@ fn run_sim_snapshots(out_dir: PathBuf, lib_dir: Option<PathBuf>) -> Result<()> {
         db.seed_demo_books()?;
     }
 
+    // Seed realistic 6-month reading activity so the Home GitHub-style heatmap showcases
+    // all 5 grayscale ink levels, streaks, and month headers in the simulator snapshots.
+    if let Ok(books) = db.list(&eidolon_library::LibraryFilter::default()) {
+        if let Some(first_book) = books.first() {
+            let today = eidolon_library::current_day_key();
+            for offset in 0..175i64 {
+                // Deterministic organic reading pattern with a lively 11-day active streak
+                let mins: u64 = if offset <= 10 {
+                    match offset % 4 {
+                        0 => 42,
+                        1 => 18,
+                        2 => 68,
+                        _ => 26,
+                    }
+                } else {
+                    let h = ((offset * 37 + 13) % 19) as u64;
+                    if h < 6 {
+                        0
+                    } else if h < 10 {
+                        10
+                    } else if h < 14 {
+                        24
+                    } else if h < 17 {
+                        44
+                    } else {
+                        75
+                    }
+                };
+                if mins > 0 {
+                    let pages = ((mins * 3) / 2).max(4) as u32;
+                    let _ = db.record_reading_day_totals(first_book.id, today - offset, pages, mins * 60);
+                }
+            }
+        }
+    }
+
     let mut app = EidolonApp::new(
         display.device_info(),
         sys.status(),
@@ -361,7 +397,15 @@ fn run_sim_snapshots(out_dir: PathBuf, lib_dir: Option<PathBuf>) -> Result<()> {
         &db,
     )?;
 
+    // 0. Editorial Home Page (6-Month & 1-Year Verified Reading Heatmap)
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("00_home_6m.png"))?;
+    app.apply_action(Action::ToggleHeatmapRange, &db, &mut display, &mut sys)?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("00b_home_1y.png"))?;
+
     // 1. Library Grid View
+    app.apply_action(Action::SwitchScreen(Screen::Library), &db, &mut display, &mut sys)?;
     app.render_and_flush(&mut display)?;
     display.save_png(&out_dir.join("01_library_grid.png"))?;
 

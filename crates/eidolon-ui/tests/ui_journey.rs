@@ -8,16 +8,19 @@ use eidolon_ui::{Action, AppSignal, EidolonApp, LibraryViewMode, Overlay, Screen
 fn setup() -> (EidolonApp, LibraryDb, SimDisplay, SimSystem) {
     let db = LibraryDb::open_in_memory().unwrap();
     db.seed_demo_books().unwrap();
-    let display = SimDisplay::default();
+    let mut display = SimDisplay::default();
     let input = SimInput::default();
-    let sys = SimSystem::default();
-    let app = EidolonApp::new(
+    let mut sys = SimSystem::default();
+    let mut app = EidolonApp::new(
         display.device_info(),
         sys.status(),
         input.probe_summary(),
         &db,
     )
     .unwrap();
+    // Existing library-focused tests start from Library; dedicated Home tests construct EidolonApp directly.
+    app.apply_action(Action::SwitchScreen(Screen::Library), &db, &mut display, &mut sys)
+        .unwrap();
     (app, db, display, sys)
 }
 
@@ -439,11 +442,11 @@ fn reader_font_cycle_swap_buttons_and_catalog_search_work() {
         .unwrap();
     assert_eq!(app.atlas.font_display_name(app.reader_prefs.font_family), "Atkinson");
 
-    // 2. Physical page button swap reverses PageNext / PagePrev
+    // 2. Physical page button swap reverses PageNext / PagePrev (instant flick stays filtered!)
     app.apply_action(Action::NextPage, &db, &mut display, &mut sys)
         .unwrap();
     assert_eq!(app.reader.as_ref().unwrap().current_page, 1);
-    assert_eq!(app.reading_stats.today_pages, 1);
+    assert_eq!(app.reading_stats.today_pages, 0);
     app.apply_action(Action::ToggleSwapButtons, &db, &mut display, &mut sys)
         .unwrap();
     assert!(app.settings.swap_page_buttons);
@@ -887,4 +890,112 @@ fn series_stacking_volume_drilldown_next_volume_and_sleep_styles_work() {
         .unwrap();
     assert!(app.filter.series.is_none());
     assert_eq!(app.entries.len(), 2);
+}
+
+#[test]
+fn home_page_heatmap_streaks_and_anti_flick_filter_work() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    db.seed_demo_books().unwrap();
+    let mut display = SimDisplay::default();
+    let mut sys = SimSystem::default();
+    let mut app = EidolonApp::new(display.device_info(), sys.status(), vec![], &db).unwrap();
+
+    // 1. Launches directly on Home with populated desk + summary + 6M heatmap default
+    assert_eq!(app.screen, Screen::Home);
+    assert!(!app.home_recent.is_empty());
+    assert_eq!(app.library_summary.books_count, 6);
+    assert_eq!(app.library_summary.manga_count, 6);
+    assert!(!app.heatmap_full_year);
+    app.render_and_flush(&mut display).unwrap();
+
+    // Toggle 6M <-> 1Y cleanly
+    app.apply_action(Action::ToggleHeatmapRange, &db, &mut display, &mut sys)
+        .unwrap();
+    assert!(app.heatmap_full_year);
+    app.render_and_flush(&mut display).unwrap();
+
+    // 2. Anti-flick test: opening a prose book and rapidly flicking 5 pages (< 8s) logs 0!
+    let first_id = app.home_recent[0].id;
+    app.apply_action(Action::StartReadingById(first_id), &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::JumpToPage(0), &db, &mut display, &mut sys)
+        .unwrap();
+    for _ in 0..5 {
+        app.simulate_page_dwell_secs(2); // rapid flick
+        app.apply_action(Action::NextPage, &db, &mut display, &mut sys)
+            .unwrap();
+    }
+    assert_eq!(app.reading_stats.today_pages, 0);
+
+    // 3. Glancing at 2 pages (15s each = 30s < 60s) and closing still logs 0!
+    app.simulate_page_dwell_secs(15);
+    app.apply_action(Action::NextPage, &db, &mut display, &mut sys)
+        .unwrap();
+    app.simulate_page_dwell_secs(15);
+    app.apply_action(Action::NextPage, &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::CloseReader, &db, &mut display, &mut sys)
+        .unwrap();
+    // Returning from Reader goes back to Home where we opened it
+    assert_eq!(app.screen, Screen::Home);
+    assert_eq!(app.reading_stats.today_pages, 0);
+    assert_eq!(app.reading_heatmap.current_streak, 0);
+
+    // 4. Genuine prose session: 2 pages × 35s = 70s (>= 60s sit-down threshold) commits both!
+    app.apply_action(Action::StartReadingById(first_id), &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::JumpToPage(0), &db, &mut display, &mut sys)
+        .unwrap();
+    for _ in 0..2 {
+        app.simulate_page_dwell_secs(35);
+        app.apply_action(Action::NextPage, &db, &mut display, &mut sys)
+            .unwrap();
+    }
+    assert_eq!(app.reading_stats.today_pages, 2);
+    assert_eq!(app.reading_stats.today_secs, 70);
+
+    // Flipping back & re-flipping an already-counted page NEVER double-counts!
+    app.simulate_page_dwell_secs(25);
+    app.apply_action(Action::PrevPage, &db, &mut display, &mut sys)
+        .unwrap();
+    app.simulate_page_dwell_secs(25);
+    app.apply_action(Action::NextPage, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.reading_stats.today_pages, 2);
+
+    // Dwelling on the final page before closing also credits that final page!
+    app.simulate_page_dwell_secs(30);
+    app.apply_action(Action::CloseReader, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.screen, Screen::Home);
+    assert_eq!(app.reading_heatmap.current_streak, 1);
+    assert_eq!(app.reading_heatmap.active_days, 1);
+    assert_eq!(app.reading_heatmap.total_pages, 3);
+    assert_eq!(app.reading_heatmap.total_secs, 100);
+    app.render_and_flush(&mut display).unwrap();
+
+    // 5. Manga 3-page threshold test (min dwell 3s, 3 pages commits even if < 60s)
+    let manga_id = app
+        .home_recent
+        .iter()
+        .find(|b| b.shelf == "manga")
+        .unwrap()
+        .id;
+    app.apply_action(Action::StartReadingById(manga_id), &db, &mut display, &mut sys)
+        .unwrap();
+    app.apply_action(Action::JumpToPage(0), &db, &mut display, &mut sys)
+        .unwrap();
+    app.simulate_page_dwell_secs(1); // < 3s flick -> ignored
+    app.apply_action(Action::NextPage, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.reading_stats.today_pages, 3);
+    for _ in 0..3 {
+        app.simulate_page_dwell_secs(5);
+        app.apply_action(Action::NextPage, &db, &mut display, &mut sys)
+            .unwrap();
+    }
+    assert_eq!(app.reading_stats.today_pages, 6);
+    app.apply_action(Action::CloseReader, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.reading_heatmap.total_pages, 6);
 }

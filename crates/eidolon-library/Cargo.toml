@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 eidolon-gfx = { path = "../eidolon-gfx" }
 image.workspace = true
+libc.workspace = true
 quick-xml.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

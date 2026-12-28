@@ -6,7 +6,9 @@
 
 use eidolon_gfx::{FontWeight, TextAlign};
 use eidolon_hal::{Rect, RefreshMode};
-use eidolon_library::{BookFormat, BookRecord, ShelfKind};
+use eidolon_library::{
+    civil_from_days, weekday_from_day_key, BookFormat, BookRecord, ReadingDay, ShelfKind,
+};
 use eidolon_notes::{draw_template, render_stroke, PageTemplate, PenTool};
 use eidolon_reader::ReaderKind;
 
@@ -42,6 +44,7 @@ pub fn render_app(app: &mut EidolonApp, mode: RefreshMode) {
         _ => {
             draw_folio_header(app);
             match app.screen {
+                Screen::Home => draw_home(app),
                 Screen::Library => draw_library(app),
                 Screen::Notes => draw_notes_studio(app),
                 Screen::Addons => draw_catalogs(app),
@@ -175,15 +178,16 @@ fn draw_folio_header(app: &mut EidolonApp) {
     );
     let status_edge = status_left - clock_w - 24;
 
-    // Inline section navigation (Library · Notes · Catalogs · Tools)
+    // Inline section navigation (Home · Library · Notes · Catalogs · Tools)
     let nav_items = [
-        (Screen::Library, 124),
-        (Screen::Notes, 104),
-        (Screen::Addons, 132),
-        (Screen::Bench, 96),
+        (Screen::Home, 96),
+        (Screen::Library, 118),
+        (Screen::Notes, 96),
+        (Screen::Addons, 124),
+        (Screen::Bench, 88),
     ];
-    let total_nav_w: i32 = nav_items.iter().map(|(_, nw)| *nw).sum::<i32>() + 3 * 14;
-    let mut nx = (status_edge - total_nav_w).max(MARGIN_X + 220);
+    let total_nav_w: i32 = nav_items.iter().map(|(_, nw)| *nw).sum::<i32>() + 4 * 12;
+    let mut nx = (status_edge - total_nav_w).max(MARGIN_X + 204);
     for (screen, nw) in nav_items {
         let r = Rect::new(nx, 24, nw as u32, 62);
         ui::nav_item(
@@ -193,10 +197,10 @@ fn draw_folio_header(app: &mut EidolonApp) {
             r,
             screen.label(),
             app.screen == screen,
-            26.0,
+            25.0,
             Action::SwitchScreen(screen),
         );
-        nx += nw + 14;
+        nx += nw + 12;
     }
 
     ui::double_rule(
@@ -332,7 +336,7 @@ fn draw_library(app: &mut EidolonApp) {
         Action::OpenSearch,
     );
 
-    let mut body_top = bar_y + bar_h as i32 + 22;
+    let body_top = bar_y + bar_h as i32 + 22;
     let footer_y = h - FOOTER_H;
 
     let per_page = app.items_per_page();
@@ -365,19 +369,6 @@ fn draw_library(app: &mut EidolonApp) {
             TextAlign::Center,
         );
     } else {
-        // Show the Daily Almanac & Continue Reading desk strip on Page 1 of Covers view
-        // when unfiltered and not inside a series drill-down.
-        let show_desk_strip = app.view_mode == LibraryViewMode::Grid
-            && app.page == 0
-            && app.filter.series.is_none()
-            && app.filter.query.is_empty()
-            && matches!(
-                app.filter.shelf.unwrap_or(ShelfKind::All),
-                ShelfKind::All | ShelfKind::Reading
-            );
-        if show_desk_strip {
-            body_top = draw_almanac_desk_strip(app, body_top);
-        }
         let body_h = (footer_y - body_top - 16).max(200);
         match app.view_mode {
             LibraryViewMode::Grid => draw_book_grid(app, start, end, body_top, body_h),
@@ -388,42 +379,40 @@ fn draw_library(app: &mut EidolonApp) {
     draw_pagination_footer(app, footer_y);
 }
 
-/// Printed Daily Almanac & 1-tap "Continue Reading" desk folio strip for Library Page 1.
-/// Combines today's oversized date block, a 7-day reading-rhythm strip, and your active book.
-fn draw_almanac_desk_strip(app: &mut EidolonApp, top_y: i32) -> i32 {
+/// Editorial Home Desk: Daily Almanac header, Currently Reading + Cross-Shelf Desk,
+/// full-width GitHub-style verified Reading Activity heatmap, Up Next row, and Studio Quick Jump.
+fn draw_home(app: &mut EidolonApp) {
     let w = app.canvas.width() as i32;
+    let h = app.canvas.height() as i32;
     let usable_w = (w - MARGIN_X * 2) as u32;
-    let strip_h = 192i32;
 
-    ui::rule(&mut app.canvas, MARGIN_X, top_y, usable_w);
-
+    // ── 1. Daily Almanac Header (y = 132..262) ─────────────────────────────────
     let date = local_almanac_date();
-    let content_y = top_y + 18;
+    let header_top = HEADER_H + 24;
 
-    // Left block: architectural oversized day numeral + month/year + weekday + 7-day rhythm strip
     let day_str = format!("{:02}", date.day);
     app.atlas.draw_text_ex(
         &mut app.canvas,
         &day_str,
         MARGIN_X,
-        content_y - 2,
+        header_top - 4,
         NUM,
         FontWeight::Bold,
-        74.0,
+        82.0,
         theme::INK,
         TextAlign::Left,
     );
 
-    let meta_x = MARGIN_X + 114;
+    let meta_x = MARGIN_X + 128;
     let mon_yr = format!("{}  {}", date.month_short, date.year);
     app.atlas.draw_text_ex(
         &mut app.canvas,
         &mon_yr,
         meta_x,
-        content_y + 8,
+        header_top + 12,
         NUM,
         FontWeight::Regular,
-        19.0,
+        20.0,
         theme::GRAPHITE,
         TextAlign::Left,
     );
@@ -431,43 +420,251 @@ fn draw_almanac_desk_strip(app: &mut EidolonApp, top_y: i32) -> i32 {
         &mut app.canvas,
         date.weekday_full,
         meta_x,
-        content_y + 38,
+        header_top + 44,
         SERIF,
         FontWeight::Italic,
-        29.0,
+        34.0,
         theme::INK,
         TextAlign::Left,
     );
 
-    // Quiet 7-day reading rhythm squares (trailing 7 days, rightmost = today)
-    let ry = content_y + 112;
-    let sq = 16u32;
-    let gap = 7i32;
-    for (i, &pages) in app.reading_week.iter().enumerate() {
-        let sx = MARGIN_X + (i as i32) * (sq as i32 + gap);
-        let r = Rect::new(sx, ry, sq, sq);
-        if pages > 0 {
-            app.canvas.fill_rect(r, theme::INK);
-        } else if i == 6 {
-            // Today (no pages yet): crisp dark outline to mark current day
-            app.canvas.stroke_rect(r, 1, theme::CHARCOAL);
-        } else {
-            app.canvas.stroke_rect(r, 1, theme::HAIRLINE);
+    // Right inline KPI trio: Streak | Today | Library
+    let hm = app.reading_heatmap.clone();
+    let summary = app.library_summary;
+    let streak_val = if hm.current_streak == 1 {
+        "1 day".to_string()
+    } else if hm.current_streak > 1 {
+        format!("{} days", hm.current_streak)
+    } else {
+        "0 days".to_string()
+    };
+    let today_mins = app.reading_stats.today_secs / 60;
+    let today_val = if app.reading_stats.today_pages > 0 {
+        format!("{}m · {} p.", today_mins.max(1), app.reading_stats.today_pages)
+    } else {
+        "Quiet".to_string()
+    };
+    let total_titles = summary.books_count + summary.manga_count;
+    let lib_val = format!("{total_titles} titles");
+
+    let kpi_blocks = [
+        ("STREAK", streak_val.as_str(), 170),
+        ("TODAY", today_val.as_str(), 210),
+        ("LIBRARY", lib_val.as_str(), 184),
+    ];
+    let mut rx = w - MARGIN_X;
+    for (idx, (lbl, val, bw)) in kpi_blocks.iter().rev().enumerate() {
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            lbl,
+            rx,
+            header_top + 14,
+            NUM,
+            FontWeight::Regular,
+            16.0,
+            theme::GRAPHITE,
+            TextAlign::Right,
+        );
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            val,
+            rx,
+            header_top + 44,
+            SERIF,
+            FontWeight::Bold,
+            29.0,
+            theme::INK,
+            TextAlign::Right,
+        );
+        rx -= bw;
+        if idx + 1 < kpi_blocks.len() {
+            app.canvas
+                .draw_vline(rx + 18, header_top + 16, 66, 1, theme::HAIRLINE);
         }
     }
-    let active_days = app.reading_week.iter().filter(|&&p| p > 0).count();
-    let rhythm_label = if app.reading_stats.today_pages > 0 {
-        format!("Today · {} p.", app.reading_stats.today_pages)
-    } else if active_days > 0 {
-        format!("{active_days}/7 days")
+
+    let sec1_rule_y = header_top + 124;
+    ui::rule(&mut app.canvas, MARGIN_X, sec1_rule_y, usable_w);
+
+    // ── 2. At Your Desk: Hero Book + Also on Your Desk (y = 282..682) ──────────
+    let sec1_y = sec1_rule_y + 24;
+    let split_x = MARGIN_X + 804;
+
+    // Pick Hero: most recent in-progress book, or most recent book overall
+    let recent = app.home_recent.clone();
+    let hero_idx = recent
+        .iter()
+        .position(|b| b.progress > 0.0 && b.progress < 0.99)
+        .or(if recent.is_empty() { None } else { Some(0) });
+
+    let mut used_ids: Vec<i64> = Vec::new();
+    if let Some(hi) = hero_idx {
+        let hero = recent[hi].clone();
+        used_ids.push(hero.id);
+
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            "AT YOUR DESK",
+            MARGIN_X,
+            sec1_y,
+            NUM,
+            FontWeight::Regular,
+            17.0,
+            theme::GRAPHITE,
+            TextAlign::Left,
+        );
+
+        let cover_r = Rect::new(MARGIN_X, sec1_y + 34, 224, 318);
+        draw_book_cover(app, &hero, cover_r);
+
+        let tx = cover_r.right() + 30;
+        let tw = (split_x - 28 - tx).max(240);
+
+        let title_lines = app
+            .atlas
+            .wrap_lines(&hero.title, tw, SERIF, FontWeight::Bold, 36.0);
+        let mut ty = sec1_y + 36;
+        for line in title_lines.iter().take(2) {
+            app.atlas.draw_text_ellipsis_ex(
+                &mut app.canvas,
+                line,
+                tx,
+                ty,
+                tw,
+                SERIF,
+                FontWeight::Bold,
+                36.0,
+                theme::INK,
+            );
+            ty += 44;
+        }
+        app.atlas.draw_text_ellipsis_ex(
+            &mut app.canvas,
+            &hero.author,
+            tx,
+            ty + 4,
+            tw,
+            SERIF,
+            FontWeight::Italic,
+            25.0,
+            theme::SLATE,
+        );
+
+        let shelf_tag = if hero.shelf == "manga" {
+            hero.series
+                .as_deref()
+                .map(|s| format!("MANGA · {s}"))
+                .unwrap_or_else(|| "MANGA".to_string())
+        } else {
+            format!("BOOK · {}", hero.format.as_str())
+        };
+        app.atlas.draw_text_ellipsis_ex(
+            &mut app.canvas,
+            &shelf_tag,
+            tx,
+            ty + 46,
+            tw,
+            NUM,
+            FontWeight::Regular,
+            17.0,
+            theme::GRAPHITE,
+        );
+
+        let prog_y = sec1_y + 216;
+        ui::progress_thread(&mut app.canvas, Rect::new(tx, prog_y, (tw.min(460)) as u32, 4), hero.progress);
+
+        let pct = (hero.progress * 100.0).round() as u32;
+        let prog_line = if hero.total_pages > 0 {
+            format!("{pct}%  ·  p. {} of {}", hero.current_page, hero.total_pages)
+        } else {
+            format!("{pct}%  ·  ready to read")
+        };
+        app.atlas.draw_text_ellipsis_ex(
+            &mut app.canvas,
+            &prog_line,
+            tx,
+            prog_y + 18,
+            tw,
+            NUM,
+            FontWeight::Regular,
+            19.0,
+            theme::GRAPHITE,
+        );
+
+        // Tap cover/metadata to resume directly
+        app.hits.push(HitTarget {
+            rect: Rect::new(
+                MARGIN_X,
+                sec1_y + 30,
+                (split_x - MARGIN_X - 24).max(200) as u32,
+                250,
+            ),
+            action: Action::StartReadingById(hero.id),
+        });
+
+        // Action buttons
+        let btn_y = cover_r.bottom() - 56;
+        ui::button(
+            &mut app.canvas,
+            &mut app.atlas,
+            &mut app.hits,
+            Rect::new(tx, btn_y, 260, 56),
+            if hero.progress > 0.0 {
+                "Continue Reading ›"
+            } else {
+                "Start Reading ›"
+            },
+            ButtonStyle::Ink,
+            22.0,
+            Action::StartReadingById(hero.id),
+        );
+        ui::button(
+            &mut app.canvas,
+            &mut app.atlas,
+            &mut app.hits,
+            Rect::new(tx + 276, btn_y, 188, 56),
+            "Library ›",
+            ButtonStyle::Hairline,
+            22.0,
+            Action::SwitchScreen(Screen::Library),
+        );
     } else {
-        "7-day log".to_string()
-    };
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            "Your reading desk is open",
+            MARGIN_X,
+            sec1_y + 120,
+            SERIF,
+            FontWeight::Bold,
+            36.0,
+            theme::INK,
+            TextAlign::Left,
+        );
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            "Add EPUB, CBZ, or PDF titles over USB or Wi-Fi Drop to begin.",
+            MARGIN_X,
+            sec1_y + 174,
+            SERIF,
+            FontWeight::Italic,
+            24.0,
+            theme::SLATE,
+            TextAlign::Left,
+        );
+    }
+
+    // Vertical divider
+    app.canvas
+        .draw_vline(split_x, sec1_y + 4, 350, 1, theme::HAIRLINE);
+
+    // Right column: Also on Your Desk (up to 2 complementary reads, preferring the opposite shelf)
+    let side_x = split_x + 28;
+    let side_w = w - MARGIN_X - side_x;
     app.atlas.draw_text_ex(
         &mut app.canvas,
-        &rhythm_label,
-        MARGIN_X + 7 * (sq as i32 + gap) + 10,
-        ry - 2,
+        "ALSO ON YOUR DESK",
+        side_x,
+        sec1_y,
         NUM,
         FontWeight::Regular,
         17.0,
@@ -475,105 +672,660 @@ fn draw_almanac_desk_strip(app: &mut EidolonApp, top_y: i32) -> i32 {
         TextAlign::Left,
     );
 
-    // Subtle vertical divider separating Date Almanac from Currently Reading spotlight
-    let div_x = MARGIN_X + 344;
-    app.canvas
-        .draw_vline(div_x, top_y + 20, (strip_h - 40) as u32, 1, theme::HAIRLINE);
-
-    // Right block: Currently Reading spotlight (first in-progress book, or most recent book)
-    let active_idx = app
-        .books
+    let hero_shelf = hero_idx
+        .and_then(|i| recent.get(i))
+        .map(|b| b.shelf.as_str())
+        .unwrap_or("books");
+    let mut side_picks: Vec<BookRecord> = Vec::new();
+    // Slot 1: prefer an active/recent book from the opposite shelf (e.g., Manga beside Philosophy!)
+    if let Some(other) = recent
         .iter()
-        .position(|b| b.progress > 0.0 && b.progress < 0.99)
-        .unwrap_or(0);
-    if let Some(book) = app.books.get(active_idx).cloned() {
-        let spot_x = div_x + 32;
-        let mini_cover = Rect::new(spot_x, content_y + 2, 102, 146);
-        draw_book_cover(app, &book, mini_cover);
+        .find(|b| !used_ids.contains(&b.id) && b.shelf != hero_shelf)
+    {
+        used_ids.push(other.id);
+        side_picks.push(other.clone());
+    }
+    for b in &recent {
+        if side_picks.len() >= 2 {
+            break;
+        }
+        if !used_ids.contains(&b.id) {
+            used_ids.push(b.id);
+            side_picks.push(b.clone());
+        }
+    }
 
-        let btn_w = 184u32;
-        let btn_r = Rect::new(w - MARGIN_X - btn_w as i32, content_y + 46, btn_w, 56);
-        ui::button(
-            &mut app.canvas,
-            &mut app.atlas,
-            &mut app.hits,
-            btn_r,
-            "Continue ›",
-            ButtonStyle::Ink,
-            22.0,
-            Action::StartReading(active_idx),
-        );
+    for (i, book) in side_picks.iter().enumerate() {
+        let row_y = sec1_y + 34 + (i as i32) * 168;
+        let mini_r = Rect::new(side_x, row_y, 100, 142);
+        draw_book_cover(app, book, mini_r);
 
-        let tx = mini_cover.right() + 28;
-        let tw = (btn_r.x - 24 - tx).max(200);
-
+        let btx = mini_r.right() + 20;
+        let btw = (side_x + side_w - btx).max(160);
+        let tag = if book.shelf == "manga" { "MANGA" } else { "BOOK" };
         app.atlas.draw_text_ex(
             &mut app.canvas,
-            "AT YOUR DESK",
-            tx,
-            content_y + 4,
+            tag,
+            btx,
+            row_y + 4,
             NUM,
             FontWeight::Regular,
-            16.0,
+            15.0,
             theme::GRAPHITE,
             TextAlign::Left,
         );
         app.atlas.draw_text_ellipsis_ex(
             &mut app.canvas,
             &book.title,
-            tx,
-            content_y + 30,
-            tw,
+            btx,
+            row_y + 28,
+            btw,
             SERIF,
             FontWeight::Bold,
-            32.0,
+            24.0,
             theme::INK,
         );
         app.atlas.draw_text_ellipsis_ex(
             &mut app.canvas,
             &book.author,
-            tx,
-            content_y + 72,
-            tw,
+            btx,
+            row_y + 62,
+            btw,
             SERIF,
             FontWeight::Italic,
-            23.0,
+            20.0,
             theme::SLATE,
-        );
-
-        let pct = (book.progress * 100.0).round() as u32;
-        let prog_line = if book.total_pages > 0 {
-            format!("{pct}%  ·  p. {} of {}", book.current_page, book.total_pages)
-        } else {
-            format!("{pct}%  ·  {}", book.format.as_str().to_ascii_lowercase())
-        };
-        app.atlas.draw_text_ellipsis_ex(
-            &mut app.canvas,
-            &prog_line,
-            tx,
-            content_y + 112,
-            tw,
-            NUM,
-            FontWeight::Regular,
-            18.0,
-            theme::GRAPHITE,
         );
         ui::progress_thread(
             &mut app.canvas,
-            Rect::new(tx, content_y + 144, (tw.min(340)) as u32, 3),
+            Rect::new(btx, row_y + 104, btw.min(310) as u32, 3),
             book.progress,
         );
-
-        // Make clicking the spotlight text/cover open the book directly too
+        let pct = (book.progress * 100.0).round() as u32;
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            &format!("{pct}% read"),
+            btx,
+            row_y + 116,
+            NUM,
+            FontWeight::Regular,
+            16.0,
+            theme::GRAPHITE,
+            TextAlign::Left,
+        );
         app.hits.push(HitTarget {
-            rect: Rect::new(spot_x, top_y, (btn_r.x - spot_x - 8).max(100) as u32, strip_h as u32),
-            action: Action::StartReading(active_idx),
+            rect: Rect::new(side_x, row_y, side_w as u32, 146),
+            action: Action::StartReadingById(book.id),
         });
+        if i == 0 && side_picks.len() > 1 {
+            ui::rule(&mut app.canvas, side_x, row_y + 156, side_w as u32);
+        }
     }
 
-    let bottom_y = top_y + strip_h;
-    ui::double_rule(&mut app.canvas, MARGIN_X, bottom_y, usable_w);
-    bottom_y + 24
+    // ── 3. GitHub-Style Verified Reading Activity Heatmap (y = 696..1234) ──────
+    let sec2_rule_y = sec1_y + 382;
+    ui::double_rule(&mut app.canvas, MARGIN_X, sec2_rule_y, usable_w);
+    let sec3_rule_y = draw_reading_heatmap(app, sec2_rule_y + 26, usable_w);
+    ui::rule(&mut app.canvas, MARGIN_X, sec3_rule_y, usable_w);
+
+    // ── 4. Bottom Desk Band: Up Next + Studio & Quick Jump (y = ~1268..1780) ───
+    let sec3_y = sec3_rule_y + 26;
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "UP NEXT ON YOUR SHELF",
+        MARGIN_X,
+        sec3_y,
+        NUM,
+        FontWeight::Regular,
+        17.0,
+        theme::GRAPHITE,
+        TextAlign::Left,
+    );
+
+    let up_next: Vec<BookRecord> = recent
+        .iter()
+        .filter(|b| !used_ids.contains(&b.id))
+        .take(3)
+        .cloned()
+        .collect();
+
+    if up_next.is_empty() {
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            "Open Library to explore all shelves and series.",
+            MARGIN_X,
+            sec3_y + 72,
+            SERIF,
+            FontWeight::Italic,
+            24.0,
+            theme::SLATE,
+            TextAlign::Left,
+        );
+    } else {
+        let card_gap = 28i32;
+        let card_w = ((split_x - 28 - MARGIN_X) - card_gap * 2) / 3;
+        let cover_h = 330u32;
+        for (idx, book) in up_next.iter().enumerate() {
+            let cx = MARGIN_X + (idx as i32) * (card_w + card_gap);
+            let cy = sec3_y + 34;
+            let cr = Rect::new(cx, cy, card_w as u32, cover_h);
+            draw_book_cover(app, book, cr);
+            app.atlas.draw_text_ellipsis_ex(
+                &mut app.canvas,
+                &book.title,
+                cx,
+                cr.bottom() + 14,
+                card_w,
+                SERIF,
+                FontWeight::Bold,
+                22.0,
+                theme::INK,
+            );
+            app.atlas.draw_text_ellipsis_ex(
+                &mut app.canvas,
+                &book.author,
+                cx,
+                cr.bottom() + 46,
+                card_w,
+                SERIF,
+                FontWeight::Italic,
+                19.0,
+                theme::SLATE,
+            );
+            app.hits.push(HitTarget {
+                rect: Rect::new(cx, cy, card_w as u32, cover_h + 84),
+                action: Action::StartReadingById(book.id),
+            });
+        }
+    }
+
+    // Vertical divider for bottom band
+    app.canvas
+        .draw_vline(split_x, sec3_y + 4, 430, 1, theme::HAIRLINE);
+
+    // Right bottom block: Notebook Card + Quick Shelf Tiles + Quick Actions
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "STUDIO & QUICK JUMP",
+        side_x,
+        sec3_y,
+        NUM,
+        FontWeight::Regular,
+        17.0,
+        theme::GRAPHITE,
+        TextAlign::Left,
+    );
+
+    // Active Notebook card
+    let nb_r = Rect::new(side_x, sec3_y + 34, side_w as u32, 146);
+    app.canvas.fill_rect(nb_r, theme::PAPER_TINT);
+    app.canvas.stroke_rect(nb_r, 1, theme::HAIRLINE);
+    let nb_title = app
+        .active_notebook()
+        .map(|n| n.title.clone())
+        .unwrap_or_else(|| "Daily Almanac".to_string());
+    let nb_meta = app
+        .active_notebook()
+        .map(|n| {
+            format!(
+                "{}  ·  Page {} of {}",
+                n.template.label(),
+                app.active_note_page + 1,
+                n.page_count
+            )
+        })
+        .unwrap_or_else(|| "Stylus notebook ready".to_string());
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "NOTEBOOK",
+        nb_r.x + 22,
+        nb_r.y + 18,
+        NUM,
+        FontWeight::Regular,
+        15.0,
+        theme::GRAPHITE,
+        TextAlign::Left,
+    );
+    app.atlas.draw_text_ellipsis_ex(
+        &mut app.canvas,
+        &nb_title,
+        nb_r.x + 22,
+        nb_r.y + 44,
+        nb_r.w as i32 - 44,
+        SERIF,
+        FontWeight::Bold,
+        28.0,
+        theme::INK,
+    );
+    app.atlas.draw_text_ellipsis_ex(
+        &mut app.canvas,
+        &nb_meta,
+        nb_r.x + 22,
+        nb_r.y + 84,
+        nb_r.w as i32 - 170,
+        SERIF,
+        FontWeight::Italic,
+        21.0,
+        theme::SLATE,
+    );
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "Open Notes ›",
+        nb_r.right() - 22,
+        nb_r.y + 88,
+        SANS,
+        FontWeight::Bold,
+        21.0,
+        theme::INK,
+        TextAlign::Right,
+    );
+    app.hits.push(HitTarget {
+        rect: nb_r,
+        action: Action::SwitchScreen(Screen::Notes),
+    });
+
+    // Two Shelf Quick-Jump tiles: Books | Manga
+    let tile_gap = 16i32;
+    let tile_w = ((side_w - tile_gap) / 2) as u32;
+    let tile_y = nb_r.bottom() + 20;
+    let tile_h = 114u32;
+
+    let books_tile = Rect::new(side_x, tile_y, tile_w, tile_h);
+    app.canvas.fill_rect(books_tile, theme::PAPER);
+    app.canvas.stroke_rect(books_tile, 1, theme::HAIRLINE);
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "BOOKS",
+        books_tile.x + 20,
+        books_tile.y + 18,
+        NUM,
+        FontWeight::Regular,
+        16.0,
+        theme::GRAPHITE,
+        TextAlign::Left,
+    );
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        &format!("{}", summary.books_count),
+        books_tile.x + 20,
+        books_tile.y + 46,
+        SERIF,
+        FontWeight::Bold,
+        36.0,
+        theme::INK,
+        TextAlign::Left,
+    );
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "shelf ›",
+        books_tile.right() - 20,
+        books_tile.y + 62,
+        SANS,
+        FontWeight::Regular,
+        20.0,
+        theme::SLATE,
+        TextAlign::Right,
+    );
+    app.hits.push(HitTarget {
+        rect: books_tile,
+        action: Action::OpenShelfFromHome(ShelfKind::Books),
+    });
+
+    let manga_tile = Rect::new(side_x + tile_w as i32 + tile_gap, tile_y, tile_w, tile_h);
+    app.canvas.fill_rect(manga_tile, theme::PAPER);
+    app.canvas.stroke_rect(manga_tile, 1, theme::HAIRLINE);
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "MANGA",
+        manga_tile.x + 20,
+        manga_tile.y + 18,
+        NUM,
+        FontWeight::Regular,
+        16.0,
+        theme::GRAPHITE,
+        TextAlign::Left,
+    );
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        &format!("{}", summary.manga_count),
+        manga_tile.x + 20,
+        manga_tile.y + 46,
+        SERIF,
+        FontWeight::Bold,
+        36.0,
+        theme::INK,
+        TextAlign::Left,
+    );
+    let manga_sub = if summary.series_count > 0 {
+        format!("{} ser. ›", summary.series_count)
+    } else {
+        "shelf ›".to_string()
+    };
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        &manga_sub,
+        manga_tile.right() - 20,
+        manga_tile.y + 62,
+        SANS,
+        FontWeight::Regular,
+        20.0,
+        theme::SLATE,
+        TextAlign::Right,
+    );
+    app.hits.push(HitTarget {
+        rect: manga_tile,
+        action: Action::OpenShelfFromHome(ShelfKind::Manga),
+    });
+
+    // Two Quick Action buttons: Wi-Fi Drop | Rest / Sleep
+    let act_y = tile_y + tile_h as i32 + 20;
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(side_x, act_y, tile_w, 60),
+        if app.wifi_server_active {
+            "Wi-Fi Drop: On"
+        } else {
+            "Wi-Fi Drop"
+        },
+        if app.wifi_server_active {
+            ButtonStyle::Ink
+        } else {
+            ButtonStyle::Hairline
+        },
+        21.0,
+        Action::ToggleWifiServer,
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        Rect::new(side_x + tile_w as i32 + tile_gap, act_y, tile_w, 60),
+        "Rest / Sleep",
+        ButtonStyle::Hairline,
+        21.0,
+        Action::Sleep,
+    );
+
+    // ── 5. Quiet Footer Colophon ───────────────────────────────────────────────
+    let foot_y = h - 78;
+    ui::rule(&mut app.canvas, MARGIN_X, foot_y - 20, usable_w);
+    let colophon = format!(
+        "Eidolon  ·  {} books  ·  {} manga  ·  verified dwell filter active",
+        summary.books_count, summary.manga_count
+    );
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        &colophon,
+        w / 2,
+        foot_y + 4,
+        SERIF,
+        FontWeight::Italic,
+        21.0,
+        theme::GRAPHITE,
+        TextAlign::Center,
+    );
+}
+
+/// 5-tier e-ink archival ink palette (`(fill, border)`) for Reading Activity cells.
+const fn heatmap_cell_colors(level: u8) -> (u8, u8) {
+    match level {
+        0 => (theme::PAPER, theme::HAIRLINE),
+        1 => (0xDD, 0xBC),
+        2 => (0xAA, 0x88),
+        3 => (0x66, 0x44),
+        _ => (theme::INK, theme::INK),
+    }
+}
+
+/// Draw the full-width GitHub-style verified reading contribution grid (`26w` / `52w`),
+/// aligned to Monday–Sunday weeks with month headers, KPI strip, and 5-tone ink legend.
+/// Returns the bottom `y` coordinate for the next section rule.
+fn draw_reading_heatmap(app: &mut EidolonApp, top_y: i32, usable_w: u32) -> i32 {
+    let w = app.canvas.width() as i32;
+    let hm = app.reading_heatmap.clone();
+    let full_year = app.heatmap_full_year;
+
+    // Header row: Title + Range toggle buttons
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "READING ACTIVITY",
+        MARGIN_X,
+        top_y + 6,
+        NUM,
+        FontWeight::Regular,
+        18.0,
+        theme::INK,
+        TextAlign::Left,
+    );
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "Darker ink = more verified reading minutes (flicks filtered out)",
+        MARGIN_X + 220,
+        top_y + 4,
+        SERIF,
+        FontWeight::Italic,
+        21.0,
+        theme::GRAPHITE,
+        TextAlign::Left,
+    );
+
+    let tog_w = 118u32;
+    let tog_h = 38u32;
+    let r_1y = Rect::new(w - MARGIN_X - tog_w as i32, top_y - 4, tog_w, tog_h);
+    let r_6m = Rect::new(r_1y.x - 10 - tog_w as i32, top_y - 4, tog_w, tog_h);
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        r_6m,
+        "6 Months",
+        if !full_year {
+            ButtonStyle::Ink
+        } else {
+            ButtonStyle::Hairline
+        },
+        19.0,
+        if full_year {
+            Action::ToggleHeatmapRange
+        } else {
+            Action::Noop
+        },
+    );
+    ui::button(
+        &mut app.canvas,
+        &mut app.atlas,
+        &mut app.hits,
+        r_1y,
+        "1 Year",
+        if full_year {
+            ButtonStyle::Ink
+        } else {
+            ButtonStyle::Hairline
+        },
+        19.0,
+        if !full_year {
+            Action::ToggleHeatmapRange
+        } else {
+            Action::Noop
+        },
+    );
+
+    let weeks: usize = if full_year { 52 } else { 26 };
+    let today_key = hm.today_key;
+    let today_wd = weekday_from_day_key(today_key) as i64; // 0 = Mon .. 6 = Sun
+    let last_monday = today_key - today_wd;
+    let grid_start = last_monday - ((weeks - 1) as i64) * 7;
+
+    let first_stored = hm.days.first().map(|d| d.day_key).unwrap_or(today_key);
+    let lookup_day = |dk: i64| -> ReadingDay {
+        if dk < first_stored {
+            return ReadingDay {
+                day_key: dk,
+                pages: 0,
+                elapsed_secs: 0,
+            };
+        }
+        let idx = (dk - first_stored) as usize;
+        hm.days.get(idx).copied().unwrap_or(ReadingDay {
+            day_key: dk,
+            pages: 0,
+            elapsed_secs: 0,
+        })
+    };
+
+    // Geometry: crisp cell sizing so both 26-week and 52-week grids span cleanly across 1328px
+    let axis_w = 56i32;
+    let (cell, gap) = if full_year { (19i32, 5i32) } else { (38i32, 9i32) };
+    let step = cell + gap;
+    let grid_px_w = (weeks as i32) * step - gap;
+    let grid_px_h = 7 * step - gap;
+
+    let total_block_w = axis_w + grid_px_w;
+    let block_x = MARGIN_X + ((usable_w as i32 - total_block_w) / 2).max(0);
+    let grid_x = block_x + axis_w;
+    let band_top = top_y + 72;
+    let band_h = 330i32; // Fixed calm band so switching 6M <-> 1Y never shifts page layout
+    let grid_y = band_top + ((band_h - grid_px_h) / 2).max(0);
+
+    // Month labels above the grid
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut prev_month = 0u32;
+    let mut last_lbl_x = -1000i32;
+    for col in 0..weeks {
+        let col_mon = grid_start + (col as i64) * 7;
+        let (_, m, _) = civil_from_days(col_mon);
+        if m != prev_month {
+            let lx = grid_x + (col as i32) * step;
+            if lx - last_lbl_x >= 56 {
+                let name = MONTHS[(m.saturating_sub(1) as usize).min(11)];
+                app.atlas.draw_text_ex(
+                    &mut app.canvas,
+                    name,
+                    lx,
+                    grid_y - 28,
+                    NUM,
+                    FontWeight::Regular,
+                    16.0,
+                    theme::GRAPHITE,
+                    TextAlign::Left,
+                );
+                last_lbl_x = lx;
+            }
+            prev_month = m;
+        }
+    }
+
+    // Weekday axis labels (Mon / Wed / Fri)
+    for (row, lbl) in [(0, "Mon"), (2, "Wed"), (4, "Fri")] {
+        let ly = grid_y + row * step + (cell - 16) / 2;
+        app.atlas.draw_text_ex(
+            &mut app.canvas,
+            lbl,
+            block_x,
+            ly,
+            NUM,
+            FontWeight::Regular,
+            15.0,
+            theme::GRAPHITE,
+            TextAlign::Left,
+        );
+    }
+
+    // Cells
+    for col in 0..weeks {
+        let cx = grid_x + (col as i32) * step;
+        for row in 0..7 {
+            let dk = grid_start + (col as i64) * 7 + row as i64;
+            if dk > today_key {
+                continue;
+            }
+            let cy = grid_y + row * step;
+            let day = lookup_day(dk);
+            let level = day.intensity_level();
+            let (fill, border) = heatmap_cell_colors(level);
+            let r = Rect::new(cx, cy, cell as u32, cell as u32);
+            app.canvas.fill_rect(r, fill);
+            if dk == today_key {
+                // Crisp double-emphasis outline on today's square
+                app.canvas.stroke_rect(r, 2, theme::INK);
+                if level >= 4 && cell >= 16 {
+                    app.canvas.stroke_rect(
+                        Rect::new(cx + 3, cy + 3, (cell - 6) as u32, (cell - 6) as u32),
+                        1,
+                        theme::PAPER,
+                    );
+                }
+            } else {
+                app.canvas.stroke_rect(r, 1, border);
+            }
+        }
+    }
+
+    // Bottom KPI strip + 5-level Ink Legend
+    let kpi_y = band_top + band_h + 24;
+    let total_mins = hm.total_secs / 60;
+    let total_time_str = if total_mins >= 60 {
+        format!("{}h {}m", total_mins / 60, total_mins % 60)
+    } else {
+        format!("{total_mins}m")
+    };
+    let stats_line = format!(
+        "Streak: {}d   ·   Longest: {}d   ·   Active: {} days   ·   Total: {} ({} p.)",
+        hm.current_streak, hm.longest_streak, hm.active_days, total_time_str, hm.total_pages
+    );
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        &stats_line,
+        MARGIN_X,
+        kpi_y + 4,
+        NUM,
+        FontWeight::Regular,
+        18.0,
+        theme::CHARCOAL,
+        TextAlign::Left,
+    );
+
+    // Legend: Less [0][1][2][3][4] More
+    let leg_sq = 18i32;
+    let leg_gap = 6i32;
+    let mut lx = w - MARGIN_X;
+    let more_w = app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "More",
+        lx,
+        kpi_y + 4,
+        NUM,
+        FontWeight::Regular,
+        16.0,
+        theme::GRAPHITE,
+        TextAlign::Right,
+    );
+    lx -= more_w + 10;
+    for level in (0u8..=4).rev() {
+        lx -= leg_sq;
+        let (fill, border) = heatmap_cell_colors(level);
+        let lr = Rect::new(lx, kpi_y + 4, leg_sq as u32, leg_sq as u32);
+        app.canvas.fill_rect(lr, fill);
+        app.canvas.stroke_rect(lr, 1, border);
+        lx -= leg_gap;
+    }
+    app.atlas.draw_text_ex(
+        &mut app.canvas,
+        "Less",
+        lx - 4,
+        kpi_y + 4,
+        NUM,
+        FontWeight::Regular,
+        16.0,
+        theme::GRAPHITE,
+        TextAlign::Right,
+    );
+
+    kpi_y + 52
 }
 
 /// Editorial bookshelf grid: covers sit directly on clean white paper without
@@ -997,48 +1749,65 @@ fn draw_book_cover(app: &mut EidolonApp, book: &BookRecord, rect: Rect) {
     }
 
     // Subtle bookbinding spine crease
-    app.canvas.draw_vline(rect.x + 22, rect.y + 1, rect.h - 2, 1, accent);
+    let compact = rect.w < 290;
+    let spine_off = if compact { 16 } else { 22 };
+    app.canvas
+        .draw_vline(rect.x + spine_off, rect.y + 1, rect.h - 2, 1, accent);
 
     // Classic ruled publisher cartouche
-    let inner = Rect::new(rect.x + 42, rect.y + 38, rect.w - 64, rect.h - 76);
+    let inner = if compact {
+        Rect::new(rect.x + 28, rect.y + 22, rect.w - 42, rect.h - 44)
+    } else {
+        Rect::new(rect.x + 42, rect.y + 38, rect.w - 64, rect.h - 76)
+    };
     app.canvas.stroke_rect(inner, 1, accent);
 
-    app.atlas.draw_text_wrapped_ex(
-        &mut app.canvas,
-        &book.title,
-        inner.x + 22,
-        inner.y + 36,
-        inner.w as i32 - 44,
-        40,
-        5,
-        SERIF,
-        FontWeight::Bold,
-        32.0,
-        fg,
-    );
+    let pad = if compact { 14 } else { 22 };
+    let title_sz = if compact { 23.0 } else { 32.0 };
+    let line_h = if compact { 29 } else { 40 };
+    let text_w = (inner.w as i32 - pad * 2).max(40);
+    let title_lines = app
+        .atlas
+        .wrap_lines(&book.title, text_w, SERIF, FontWeight::Bold, title_sz);
+    let mut ty = inner.y + if compact { 22 } else { 36 };
+    for line in title_lines.iter().take(4) {
+        app.atlas.draw_text_ellipsis_ex(
+            &mut app.canvas,
+            line,
+            inner.x + pad,
+            ty,
+            text_w,
+            SERIF,
+            FontWeight::Bold,
+            title_sz,
+            fg,
+        );
+        ty += line_h;
+    }
 
-    let rule_y = inner.bottom() - 104;
-    app.canvas.draw_hline(inner.x + 22, rule_y, 56, 1, accent);
+    let rule_y = inner.bottom() - if compact { 76 } else { 104 };
+    app.canvas
+        .draw_hline(inner.x + pad, rule_y, if compact { 40 } else { 56 }, 1, accent);
 
     app.atlas.draw_text_ellipsis_ex(
         &mut app.canvas,
         &book.author,
-        inner.x + 22,
-        rule_y + 20,
-        inner.w as i32 - 44,
+        inner.x + pad,
+        rule_y + if compact { 14 } else { 20 },
+        text_w,
         SERIF,
         FontWeight::Italic,
-        24.0,
+        if compact { 19.0 } else { 24.0 },
         fg,
     );
     app.atlas.draw_text_ex(
         &mut app.canvas,
         &book.format.as_str().to_ascii_lowercase(),
-        inner.x + 22,
-        inner.bottom() - 36,
+        inner.x + pad,
+        inner.bottom() - if compact { 28 } else { 36 },
         NUM,
         FontWeight::Regular,
-        17.0,
+        if compact { 15.0 } else { 17.0 },
         accent,
         TextAlign::Left,
     );

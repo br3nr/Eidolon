@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -16,8 +16,8 @@ use eidolon_hal::{
 };
 use eidolon_library::{
     build_and_cache_hd_cover, extract_book_cover_bytes, load_thumbnail, simple_hash_key,
-    BookRecord, BookmarkRecord, LibraryDb, LibraryFilter, RawThumbnail, ReadingStats, ShelfKind,
-    SortOrder,
+    BookRecord, BookmarkRecord, LibraryDb, LibraryFilter, LibrarySummary, RawThumbnail,
+    ReadingHeatmap, ReadingStats, ShelfKind, SortOrder,
 };
 use eidolon_notes::{export_page_svg, Notebook, NotesDb, PageTemplate, PenTool, StrokePoint, VectorStroke};
 use eidolon_reader::{BookSession, MangaOptions, PageRender, ReaderKind, ReaderPrefs};
@@ -47,6 +47,7 @@ pub enum LibraryEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
+    Home,
     Library,
     Notes,
     Addons,
@@ -57,10 +58,17 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 4] = [Screen::Library, Screen::Notes, Screen::Addons, Screen::Bench];
+    pub const ALL: [Screen; 5] = [
+        Screen::Home,
+        Screen::Library,
+        Screen::Notes,
+        Screen::Addons,
+        Screen::Bench,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Home => "Home",
             Self::Library => "Library",
             Self::Notes => "Notes",
             Self::Addons => "Catalogs",
@@ -111,6 +119,9 @@ pub enum Action {
     BookMarkFinished(usize),
     BookResetProgress(usize),
     StartReading(usize),
+    StartReadingById(i64),
+    OpenShelfFromHome(ShelfKind),
+    ToggleHeatmapRange,
     OpenNextVolume,
     CloseReader,
     ToggleReaderHud,
@@ -213,6 +224,12 @@ struct DownloadOutcome {
     result: std::result::Result<PathBuf, String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingReadingTurn {
+    book_id: i64,
+    elapsed_secs: u64,
+}
+
 pub struct EidolonApp {
     pub screen: Screen,
     pub view_mode: LibraryViewMode,
@@ -221,6 +238,8 @@ pub struct EidolonApp {
     pub page: usize,
     pub books: Vec<BookRecord>,
     pub entries: Vec<LibraryEntry>,
+    pub home_recent: Vec<BookRecord>,
+    pub library_summary: LibrarySummary,
     pub device_info: DeviceInfo,
     pub system_status: SystemStatus,
     pub wifi_server_active: bool,
@@ -233,6 +252,7 @@ pub struct EidolonApp {
     pub settings: UserSettings,
     settings_path: Option<PathBuf>,
     sleep_return_screen: Screen,
+    reader_return_screen: Screen,
     sleep_saved_brightness: Option<u8>,
     sleep_ignore_power_until: Option<Instant>,
     pending_suspend_at: Option<Instant>,
@@ -246,7 +266,13 @@ pub struct EidolonApp {
     pub next_volume_book: Option<BookRecord>,
     pub reading_stats: ReadingStats,
     pub reading_week: [u32; 7],
+    pub reading_heatmap: ReadingHeatmap,
+    pub heatmap_full_year: bool,
     page_entered_at: Instant,
+    session_counted_pages: HashSet<usize>,
+    session_pending_turns: Vec<PendingReadingTurn>,
+    session_qualified_secs: u64,
+    session_committed: bool,
     pub reader_prefs: ReaderPrefs,
     pub manga_opts: MangaOptions,
     pub turns_since_flash: u32,
@@ -314,15 +340,20 @@ impl EidolonApp {
         };
         let reading_stats = db.reading_stats_today(None).unwrap_or_default();
         let reading_week = db.reading_week_days().unwrap_or([0; 7]);
+        let reading_heatmap = db.reading_heatmap(371).unwrap_or_default();
+        let home_recent = db.home_recent_books(12).unwrap_or_default();
+        let library_summary = db.library_summary().unwrap_or_default();
         let entries = build_library_entries(&books, &filter);
         Ok(Self {
-            screen: Screen::Library,
+            screen: Screen::Home,
             view_mode: LibraryViewMode::Grid,
             overlay: Overlay::None,
             filter,
             page: 0,
             books,
             entries,
+            home_recent,
+            library_summary,
             device_info,
             system_status,
             wifi_server_active: false,
@@ -334,7 +365,8 @@ impl EidolonApp {
             scanning: false,
             settings: UserSettings::default(),
             settings_path: None,
-            sleep_return_screen: Screen::Library,
+            sleep_return_screen: Screen::Home,
+            reader_return_screen: Screen::Home,
             sleep_saved_brightness: None,
             sleep_ignore_power_until: None,
             pending_suspend_at: None,
@@ -348,7 +380,13 @@ impl EidolonApp {
             next_volume_book: None,
             reading_stats,
             reading_week,
+            reading_heatmap,
+            heatmap_full_year: false,
             page_entered_at: Instant::now(),
+            session_counted_pages: HashSet::new(),
+            session_pending_turns: Vec::new(),
+            session_qualified_secs: 0,
+            session_committed: false,
             reader_prefs: ReaderPrefs::default(),
             manga_opts: MangaOptions::default(),
             turns_since_flash: 0,
@@ -474,11 +512,19 @@ impl EidolonApp {
     /// Return the book to showcase on the Sleep Screen (active reader book or most recent book).
     pub fn sleep_cover_book(&self) -> Option<BookRecord> {
         if let Some(ref session) = self.reader {
-            if let Some(found) = self.books.iter().find(|b| b.id == session.book_id) {
+            if let Some(found) = self
+                .home_recent
+                .iter()
+                .chain(self.books.iter())
+                .find(|b| b.id == session.book_id)
+            {
                 return Some(found.clone());
             }
         }
-        self.books.first().cloned()
+        self.home_recent
+            .first()
+            .or_else(|| self.books.first())
+            .cloned()
     }
 
     /// Render the book-cover sleep screen, power down frontlight & Wi-Fi, flush
@@ -565,6 +611,8 @@ impl EidolonApp {
             self.system_status.frontlight_brightness = prev_b;
         }
         self.screen = self.sleep_return_screen;
+        // Reset page dwell timer on wake so hours spent sleeping never count as reading time.
+        self.page_entered_at = Instant::now();
         // Suppress any buffered wake Power-button press for 500ms so waking cannot
         // immediately re-trigger sleep, while keeping rapid follow-up tests snappy.
         self.sleep_ignore_power_until = Some(Instant::now() + Duration::from_millis(500));
@@ -589,11 +637,23 @@ impl EidolonApp {
     pub fn reload_books(&mut self, db: &LibraryDb) -> Result<()> {
         self.books = db.list(&self.filter)?;
         self.entries = build_library_entries(&self.books, &self.filter);
+        self.home_recent = db.home_recent_books(12).unwrap_or_default();
+        self.library_summary = db.library_summary().unwrap_or_default();
+        self.reading_stats = db.reading_stats_today(None).unwrap_or_default();
+        self.reading_week = db.reading_week_days().unwrap_or([0; 7]);
+        self.reading_heatmap = db.reading_heatmap(371).unwrap_or_default();
         let max_page = self.total_pages().saturating_sub(1);
         if self.page > max_page {
             self.page = max_page;
         }
         Ok(())
+    }
+
+    /// Backdate `page_entered_at` by `secs` seconds (useful in deterministic tests
+    /// verifying the anti-flick dwell threshold without wall-clock sleeps).
+    pub fn simulate_page_dwell_secs(&mut self, secs: u64) {
+        let dur = Duration::from_secs(secs);
+        self.page_entered_at = Instant::now().checked_sub(dur).unwrap_or_else(Instant::now);
     }
 
     /// Return a crisp 300 PPI Floyd-Steinberg dithered cover for the Sleep Screen
@@ -897,7 +957,10 @@ impl EidolonApp {
         sys: &mut dyn SystemControl,
     ) -> Result<bool> {
         let allowed_screen = self.overlay == Overlay::None
-            && matches!(self.screen, Screen::Reader | Screen::Library | Screen::Addons);
+            && matches!(
+                self.screen,
+                Screen::Home | Screen::Reader | Screen::Library | Screen::Addons
+            );
         let w = self.canvas.width() as i32;
         const EDGE_W: i32 = 180;
 
@@ -1205,7 +1268,7 @@ impl EidolonApp {
                 };
                 self.apply_action(act, db, display, sys)
             }
-            Button::Home => self.apply_action(Action::SwitchScreen(Screen::Library), db, display, sys),
+            Button::Home => self.apply_action(Action::SwitchScreen(Screen::Home), db, display, sys),
             Button::Back => self.apply_action(Action::CloseOverlay, db, display, sys),
             Button::Wake => Ok(AppSignal::Continue),
             Button::Power => {
@@ -1242,6 +1305,13 @@ impl EidolonApp {
             Action::SwitchScreen(s) => {
                 if self.screen == s && self.overlay == Overlay::None {
                     return Ok(AppSignal::Continue);
+                }
+                if s == Screen::Home {
+                    self.reading_stats = db.reading_stats_today(None).unwrap_or_default();
+                    self.reading_week = db.reading_week_days().unwrap_or([0; 7]);
+                    self.reading_heatmap = db.reading_heatmap(371).unwrap_or_default();
+                    self.home_recent = db.home_recent_books(12).unwrap_or_default();
+                    self.library_summary = db.library_summary().unwrap_or_default();
                 }
                 self.screen = s;
                 self.overlay = Overlay::None;
@@ -1415,23 +1485,50 @@ impl EidolonApp {
                     self.open_book_in_reader(book, db)?;
                 }
             }
+            Action::StartReadingById(book_id) => {
+                let found = self
+                    .home_recent
+                    .iter()
+                    .chain(self.books.iter())
+                    .find(|b| b.id == book_id)
+                    .cloned();
+                if let Some(book) = found {
+                    self.open_book_in_reader(book, db)?;
+                }
+            }
+            Action::OpenShelfFromHome(shelf) => {
+                self.filter.shelf = Some(shelf);
+                self.filter.series = None;
+                self.filter.query.clear();
+                self.page = 0;
+                self.library_turns_since_flash = 0;
+                self.screen = Screen::Library;
+                self.overlay = Overlay::None;
+                self.reload_books(db)?;
+                self.force_redraw(RefreshMode::FullClear);
+            }
+            Action::ToggleHeatmapRange => {
+                self.heatmap_full_year = !self.heatmap_full_year;
+                self.force_redraw(RefreshMode::PartialGray);
+            }
             Action::OpenNextVolume => {
                 if let Some(next_book) = self.next_volume_book.clone() {
+                    self.flush_final_reader_page_if_committed(db);
                     self.persist_reader_progress(db);
                     self.open_book_in_reader(next_book, db)?;
                 }
             }
             Action::CloseReader => {
+                self.flush_final_reader_page_if_committed(db);
                 self.persist_reader_progress(db);
+                self.reset_reading_session_filter();
                 self.reader = None;
                 self.reader_page = None;
                 self.next_volume_book = None;
                 self.reader_bookmarks.clear();
                 self.reader_page_annotations.clear();
-                self.reading_stats = db.reading_stats_today(None).unwrap_or_default();
-                self.reading_week = db.reading_week_days().unwrap_or([0; 7]);
                 self.overlay = Overlay::None;
-                self.screen = Screen::Library;
+                self.screen = self.reader_return_screen;
                 let _ = self.reload_books(db);
                 self.force_redraw(RefreshMode::FullClear);
             }
@@ -1630,6 +1727,9 @@ impl EidolonApp {
                 self.force_redraw(RefreshMode::FullClear);
             }
             Action::Sleep => {
+                if self.screen == Screen::Reader {
+                    self.flush_final_reader_page_if_committed(db);
+                }
                 self.enter_sleep(display, sys)?;
                 self.last_event_text = "Resting".to_string();
             }
@@ -1964,9 +2064,13 @@ impl EidolonApp {
         let rendered = session.render_current_page(&mut self.atlas)?;
         let _ = db.touch_opened(book.id, rendered.page as u32, rendered.total_pages as u32);
         self.next_volume_book = db.next_volume_in_series(&book).unwrap_or(None);
+        if matches!(self.screen, Screen::Home | Screen::Library) {
+            self.reader_return_screen = self.screen;
+        }
         self.reader_page = Some(rendered);
         self.reader = Some(session);
         self.toc_show_bookmarks = false;
+        self.reset_reading_session_filter();
         self.page_entered_at = Instant::now();
         self.reading_stats = db.reading_stats_today(Some(book.id)).unwrap_or_default();
         self.reload_reader_extras(db);
@@ -1977,33 +2081,109 @@ impl EidolonApp {
         Ok(())
     }
 
-    fn step_reader(&mut self, delta: i32, db: &LibraryDb) -> Result<()> {
-        let Some(ref mut session) = self.reader else {
-            return Ok(());
-        };
-        let target = (session.current_page as i32 + delta)
-            .clamp(0, session.total_pages().saturating_sub(1) as i32) as usize;
-        if target == session.current_page {
-            return Ok(());
+    fn reset_reading_session_filter(&mut self) {
+        self.session_counted_pages.clear();
+        self.session_pending_turns.clear();
+        self.session_qualified_secs = 0;
+        self.session_committed = false;
+    }
+
+    /// Anti-flick reading filter:
+    /// - Requires format-aware minimum dwell time (`>= 8s` prose, `>= 3s` manga)
+    /// - Deduplicates pages within a session so bouncing back/forth never double-counts
+    /// - Buffers turns until a real sit-down threshold (`>= 3` qualified pages OR `>= 60s`
+    ///   verified dwell time) before committing to SQLite, so opening and glancing never
+    ///   triggers false reading days.
+    fn record_qualified_page_dwell(
+        &mut self,
+        book_id: i64,
+        page: usize,
+        is_manga: bool,
+        elapsed_secs: u64,
+        db: &LibraryDb,
+    ) -> bool {
+        let min_dwell = if is_manga { 3 } else { 8 };
+        if elapsed_secs < min_dwell {
+            return false;
         }
-        let is_manga = session.kind == ReaderKind::Manga;
-        let book_id = session.book_id;
-        session.go_to_page(target);
-        let rendered = session.render_current_page(&mut self.atlas)?;
-        self.reader_page = Some(rendered);
-        let elapsed = self.page_entered_at.elapsed().as_secs();
-        self.page_entered_at = Instant::now();
-        let _ = db.record_reading_turn(book_id, elapsed);
-        // Update today's reading counters in memory instead of running 3 extra SQLite
-        // aggregate/week queries synchronously on every page turn.
+        if !self.session_counted_pages.insert(page) {
+            return false;
+        }
+        let clamped = elapsed_secs.min(180);
+        self.session_qualified_secs = self.session_qualified_secs.saturating_add(clamped);
+
+        if self.session_committed {
+            self.commit_single_reading_turn(book_id, clamped, db);
+            return true;
+        }
+
+        self.session_pending_turns.push(PendingReadingTurn {
+            book_id,
+            elapsed_secs: clamped,
+        });
+        if self.session_pending_turns.len() >= 3 || self.session_qualified_secs >= 60 {
+            self.session_committed = true;
+            let turns = std::mem::take(&mut self.session_pending_turns);
+            for turn in turns {
+                self.commit_single_reading_turn(turn.book_id, turn.elapsed_secs, db);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn commit_single_reading_turn(&mut self, book_id: i64, clamped_secs: u64, db: &LibraryDb) {
+        let _ = db.record_reading_turn(book_id, clamped_secs);
         self.reading_stats.today_pages = self.reading_stats.today_pages.saturating_add(1);
         self.reading_stats.today_secs = self
             .reading_stats
             .today_secs
-            .saturating_add(elapsed.clamp(2, 180));
+            .saturating_add(clamped_secs.clamp(2, 180));
         if self.reading_stats.today_pages >= 2 {
             self.reading_stats.avg_secs_per_page =
                 self.reading_stats.today_secs as f32 / self.reading_stats.today_pages as f32;
+        }
+    }
+
+    /// When closing or locking out of an already-committed reading session, credit the
+    /// final page if the reader dwelled long enough on it.
+    fn flush_final_reader_page_if_committed(&mut self, db: &LibraryDb) {
+        if !self.session_committed {
+            return;
+        }
+        let Some(ref session) = self.reader else {
+            return;
+        };
+        let book_id = session.book_id;
+        let page = session.current_page;
+        let is_manga = session.kind == ReaderKind::Manga;
+        let elapsed = self.page_entered_at.elapsed().as_secs();
+        self.page_entered_at = Instant::now();
+        self.record_qualified_page_dwell(book_id, page, is_manga, elapsed, db);
+    }
+
+    fn step_reader(&mut self, delta: i32, db: &LibraryDb) -> Result<()> {
+        let Some(ref mut session) = self.reader else {
+            return Ok(());
+        };
+        let prev_page = session.current_page;
+        let target = (prev_page as i32 + delta)
+            .clamp(0, session.total_pages().saturating_sub(1) as i32) as usize;
+        if target == prev_page {
+            return Ok(());
+        }
+        let is_manga = session.kind == ReaderKind::Manga;
+        let book_id = session.book_id;
+        // Measure dwell time BEFORE rasterizing the target page so slow image
+        // decoding/dithering never inflates dwell time and sneaks rapid flicks past the filter.
+        let elapsed = self.page_entered_at.elapsed().as_secs();
+        session.go_to_page(target);
+        let rendered = session.render_current_page(&mut self.atlas)?;
+        self.reader_page = Some(rendered);
+        self.page_entered_at = Instant::now();
+        // Only forward reading progress counts toward daily reading activity & streaks.
+        if delta > 0 {
+            self.record_qualified_page_dwell(book_id, prev_page, is_manga, elapsed, db);
         }
         self.persist_reader_progress(db);
         // Only reload stylus annotations for the new page (bookmarks don't change on page turns).

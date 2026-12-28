@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -138,6 +138,54 @@ pub struct ReadingStats {
     pub today_secs: u64,
     /// Measured average seconds per page (0.0 if not enough data yet).
     pub avg_secs_per_page: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadingDay {
+    /// Local calendar day index (days since 1970-01-01 in local timezone).
+    pub day_key: i64,
+    pub pages: u32,
+    pub elapsed_secs: u64,
+}
+
+impl ReadingDay {
+    /// 5-tier e-ink intensity level (`0` = none, `1..=4` = light wash to solid ink)
+    /// driven by verified active reading minutes so dense prose and manga score fairly.
+    pub const fn intensity_level(self) -> u8 {
+        if self.elapsed_secs == 0 && self.pages == 0 {
+            return 0;
+        }
+        let mins = self.elapsed_secs / 60;
+        if mins >= 60 {
+            4
+        } else if mins >= 30 {
+            3
+        } else if mins >= 15 {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadingHeatmap {
+    pub today_key: i64,
+    /// Chronological daily cells ending on `today_key`.
+    pub days: Vec<ReadingDay>,
+    pub current_streak: u32,
+    pub longest_streak: u32,
+    pub active_days: u32,
+    pub total_pages: u32,
+    pub total_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LibrarySummary {
+    pub books_count: usize,
+    pub manga_count: usize,
+    pub series_count: usize,
+    pub in_progress_count: usize,
 }
 
 pub struct LibraryDb {
@@ -423,10 +471,19 @@ impl LibraryDb {
         Ok(out)
     }
 
-    /// Record a completed page turn into today's reading ledger. Clamps idle pauses
-    /// above 3 minutes so stepping away never skews reading-time estimates.
+    /// Record a completed, verified page turn into today's reading ledger. Clamps
+    /// idle pauses above 3 minutes so stepping away never skews reading-time estimates.
     pub fn record_reading_turn(&self, book_id: i64, elapsed_secs: u64) -> Result<()> {
-        let day_key = current_day_key();
+        self.record_reading_turn_on_day(book_id, current_day_key(), elapsed_secs)
+    }
+
+    /// Record a verified page turn on an explicit local `day_key`.
+    pub fn record_reading_turn_on_day(
+        &self,
+        book_id: i64,
+        day_key: i64,
+        elapsed_secs: u64,
+    ) -> Result<()> {
         let clamped = elapsed_secs.clamp(2, 180) as i64;
         self.conn.execute(
             "INSERT INTO reading_log (book_id, day_key, pages, elapsed_secs)
@@ -435,6 +492,25 @@ impl LibraryDb {
                  pages = pages + 1,
                  elapsed_secs = elapsed_secs + excluded.elapsed_secs",
             params![book_id, day_key, clamped],
+        )?;
+        Ok(())
+    }
+
+    /// Record an aggregate day entry (used for simulator demo history & tests).
+    pub fn record_reading_day_totals(
+        &self,
+        book_id: i64,
+        day_key: i64,
+        pages: u32,
+        elapsed_secs: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO reading_log (book_id, day_key, pages, elapsed_secs)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(book_id, day_key) DO UPDATE SET
+                 pages = pages + excluded.pages,
+                 elapsed_secs = elapsed_secs + excluded.elapsed_secs",
+            params![book_id, day_key, i64::from(pages), elapsed_secs as i64],
         )?;
         Ok(())
     }
@@ -492,6 +568,141 @@ impl LibraryDb {
             if idx < 7 {
                 out[idx] = pages.max(0) as u32;
             }
+        }
+        Ok(out)
+    }
+
+    /// Build a full GitHub-style daily reading activity heatmap covering the trailing
+    /// `span_days` (typically `371` = 53 weeks) plus all-time streak & time totals.
+    pub fn reading_heatmap(&self, span_days: usize) -> Result<ReadingHeatmap> {
+        let today = current_day_key();
+        let span = span_days.max(7);
+        let start = today - (span as i64 - 1);
+
+        let mut stmt = self.conn.prepare(
+            "SELECT day_key, COALESCE(SUM(pages), 0), COALESCE(SUM(elapsed_secs), 0)
+             FROM reading_log
+             GROUP BY day_key
+             ORDER BY day_key ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?.max(0) as u32,
+                r.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        })?;
+
+        let mut by_day: HashMap<i64, (u32, u64)> = HashMap::new();
+        let mut active_keys: Vec<i64> = Vec::new();
+        let mut total_pages = 0u32;
+        let mut total_secs = 0u64;
+
+        for row in rows {
+            let (dk, pages, secs) = row?;
+            if pages > 0 || secs > 0 {
+                by_day.insert(dk, (pages, secs));
+                active_keys.push(dk);
+                total_pages = total_pages.saturating_add(pages);
+                total_secs = total_secs.saturating_add(secs);
+            }
+        }
+
+        // Longest streak across all recorded days
+        let mut longest_streak = 0u32;
+        let mut run = 0u32;
+        let mut prev_dk: Option<i64> = None;
+        for &dk in &active_keys {
+            if prev_dk.is_some_and(|p| dk == p + 1) {
+                run += 1;
+            } else {
+                run = 1;
+            }
+            longest_streak = longest_streak.max(run);
+            prev_dk = Some(dk);
+        }
+
+        // Current streak: anchored at today if read today, or yesterday if not read yet today
+        let mut current_streak = 0u32;
+        let anchor = if by_day.contains_key(&today) {
+            Some(today)
+        } else if by_day.contains_key(&(today - 1)) {
+            Some(today - 1)
+        } else {
+            None
+        };
+        if let Some(mut cursor) = anchor {
+            while by_day.contains_key(&cursor) {
+                current_streak += 1;
+                cursor -= 1;
+            }
+        }
+
+        let mut days = Vec::with_capacity(span);
+        for offset in 0..span {
+            let dk = start + offset as i64;
+            let (pages, elapsed_secs) = by_day.get(&dk).copied().unwrap_or((0, 0));
+            days.push(ReadingDay {
+                day_key: dk,
+                pages,
+                elapsed_secs,
+            });
+        }
+
+        Ok(ReadingHeatmap {
+            today_key: today,
+            days,
+            current_streak,
+            longest_streak,
+            active_days: active_keys.len() as u32,
+            total_pages,
+            total_secs,
+        })
+    }
+
+    /// Lightweight library shelf & series counts for the Home screen overview.
+    pub fn library_summary(&self) -> Result<LibrarySummary> {
+        let books_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM books WHERE shelf = 'books'",
+            [],
+            |r| r.get(0),
+        )?;
+        let manga_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM books WHERE shelf = 'manga'",
+            [],
+            |r| r.get(0),
+        )?;
+        let series_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM (SELECT series FROM books WHERE series IS NOT NULL GROUP BY series HAVING COUNT(*) >= 2)",
+            [],
+            |r| r.get(0),
+        )?;
+        let in_progress_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM books WHERE progress > 0.0 AND progress < 0.99",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(LibrarySummary {
+            books_count: books_count.max(0) as usize,
+            manga_count: manga_count.max(0) as usize,
+            series_count: series_count.max(0) as usize,
+            in_progress_count: in_progress_count.max(0) as usize,
+        })
+    }
+
+    /// Return the most recently opened books across all shelves (independent of active
+    /// Library filters) for the Home page "At Your Desk" & "Up Next" shelves.
+    pub fn home_recent_books(&self, limit: usize) -> Result<Vec<BookRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, path, title, author, format, shelf, series, series_index, file_size, mtime, progress, current_page, total_pages, last_opened, thumb_path
+             FROM books
+             ORDER BY last_opened DESC, mtime DESC, title COLLATE NOCASE ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1) as i64], map_book_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -655,11 +866,58 @@ fn map_book_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BookRecord> {
     })
 }
 
-fn current_day_key() -> i64 {
-    SystemTime::now()
+/// Current local calendar day index (days since 1970-01-01 in the device's local
+/// timezone) so evening/morning reading always lands on the right calendar square.
+pub fn current_day_key() -> i64 {
+    let unix_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or(0)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&unix_secs, &mut tm).is_null() };
+    if ok {
+        days_from_civil(
+            tm.tm_year + 1900,
+            (tm.tm_mon + 1).clamp(1, 12) as u32,
+            tm.tm_mday.clamp(1, 31) as u32,
+        )
+    } else {
+        #[allow(clippy::unnecessary_cast)]
+        let secs_i64 = unix_secs as i64;
+        secs_i64.div_euclid(86_400)
+    }
+}
+
+/// Howard Hinnant's exact proleptic Gregorian `(y, m, d)` -> days since 1970-01-01.
+pub fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Exact inverse: days since 1970-01-01 -> `(year, month 1..=12, day 1..=31)`.
+pub fn civil_from_days(day_key: i64) -> (i32, u32, u32) {
+    let z = day_key + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m as u32, d as u32)
+}
+
+/// ISO weekday for a `day_key`: `0 = Monday .. 6 = Sunday`.
+pub fn weekday_from_day_key(day_key: i64) -> u32 {
+    (day_key + 3).rem_euclid(7) as u32
 }
 
 #[cfg(test)]
