@@ -263,10 +263,10 @@ impl SystemControl for KoboSystem {
             }
         }
 
-        // 3. Sync storage and let the sleep-screen FullClear EPDC flush & power-key
-        //    release debounce settle (~550ms instead of 1200ms).
+        // 3. Sync storage (the 1.2s non-blocking grace window in EidolonApp already
+        //    let the sleep-screen FullClear EPDC flush & Power-key release settle).
         let _ = Command::new("sync").status();
-        std::thread::sleep(Duration::from_millis(550));
+        std::thread::sleep(Duration::from_millis(60));
 
         // 4. Enter suspend-to-RAM (retry up to 3 times with short 400ms backoff if
         //    EPDC/IRQ is still settling, so immediate follow-up wakes never stall 3s).

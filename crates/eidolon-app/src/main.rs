@@ -191,9 +191,19 @@ fn run_kobo(args: &[String]) -> Result<i32> {
             }
         }
 
-        // Keep CPU asleep in kernel `poll(2)` when idle so Cortex-A53 cores drop into
+        // Fire deferred kernel suspend if the 1.2s post-lock grace window has already elapsed.
+        if app.poll_pending_sleep(&mut display, &mut sys)? {
+            last_activity = Instant::now();
+            continue;
+        }
+
+        // Keep CPU asleep in kernel `poll(2)` when idle so Cortex-A7 cores drop into
         // low-power WFI; `poll(2)` still wakes in <0.1 ms on any touch, stylus, or button.
-        let poll_wait = if app.is_drawing_active() {
+        // During the 1.2s post-lock grace window, cap `poll(2)` to the remaining grace
+        // delay so a swift unlock cancels suspend immediately while real sleep fires on time.
+        let poll_wait = if let Some(rem) = app.pending_suspend_delay() {
+            rem.max(Duration::from_millis(20))
+        } else if app.is_drawing_active() {
             Duration::from_millis(25)
         } else if app.downloading_title.is_some() || wifi_srv.is_some() {
             Duration::from_millis(400)
@@ -271,6 +281,11 @@ fn run_kobo(args: &[String]) -> Result<i32> {
             }
             app.render_and_flush(&mut display)?;
         } else {
+            // Fire deferred kernel deep suspend once the 1.2s post-lock grace window expires.
+            if app.poll_pending_sleep(&mut display, &mut sys)? {
+                last_activity = Instant::now();
+                continue;
+            }
             // Flush any coalesced tail ink if finger/stylus paused mid-stroke.
             if app.is_drawing_active() {
                 app.render_and_flush(&mut display)?;

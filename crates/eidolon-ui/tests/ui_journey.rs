@@ -151,7 +151,10 @@ fn sleep_screen_enters_and_wakes_cleanly() {
     app.apply_action(Action::Sleep, &db, &mut display, &mut sys)
         .unwrap();
     assert_eq!(app.screen, Screen::Sleep);
-    assert_eq!(sys.sleep_requests, 1);
+    // Kernel suspend is deferred by a 1.2s non-blocking grace window so swift
+    // lock -> unlock cancels suspend immediately with zero delay.
+    assert!(app.pending_suspend_delay().is_some());
+    assert_eq!(sys.sleep_requests, 0);
     assert!(!app.system_status.wifi_enabled);
     assert_eq!(app.system_status.frontlight_brightness, 0);
 

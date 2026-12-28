@@ -209,6 +209,7 @@ pub struct EidolonApp {
     sleep_return_screen: Screen,
     sleep_saved_brightness: Option<u8>,
     sleep_ignore_power_until: Option<Instant>,
+    pending_suspend_at: Option<Instant>,
     usb_was_connected: bool,
     usb_prompt_dismissed: bool,
     pub reader: Option<BookSession>,
@@ -304,6 +305,7 @@ impl EidolonApp {
             sleep_return_screen: Screen::Library,
             sleep_saved_brightness: None,
             sleep_ignore_power_until: None,
+            pending_suspend_at: None,
             usb_was_connected: system_status.usb_connected,
             usb_prompt_dismissed: false,
             reader: None,
@@ -478,17 +480,49 @@ impl EidolonApp {
         self.force_redraw(RefreshMode::FullClear);
         self.render_and_flush(display)?;
 
-        // Blocks on real Kobo hardware until power button / cover wake; returns Ok(false)
-        // in simulator or if kernel aborts suspend early (stay safely on lock screen!).
+        // Defer kernel suspend-to-RAM by a 1.2s non-blocking grace window so:
+        // 1. Swift lock -> unlock wakes in <0.2s without ever entering or racing `mem` suspend.
+        // 2. The Sleep screen FullClear (~450ms) and Power-button IRQ fully settle before
+        //    `/sys/power/state` is written, letting real sleep succeed on attempt 1/3.
+        self.pending_suspend_at = Some(Instant::now() + Duration::from_millis(1200));
+        Ok(())
+    }
+
+    /// Time remaining until a locked device enters kernel deep suspend (`None` if not pending).
+    pub fn pending_suspend_delay(&self) -> Option<Duration> {
+        let at = self.pending_suspend_at?;
+        Some(at.saturating_duration_since(Instant::now()))
+    }
+
+    /// Enter kernel deep suspend once the non-blocking lock grace period has elapsed.
+    /// Returns `Ok(true)` if the device woke back up from hardware suspend.
+    pub fn poll_pending_sleep(
+        &mut self,
+        display: &mut dyn Display,
+        sys: &mut dyn SystemControl,
+    ) -> Result<bool> {
+        let Some(at) = self.pending_suspend_at else {
+            return Ok(false);
+        };
+        if self.screen != Screen::Sleep {
+            self.pending_suspend_at = None;
+            return Ok(false);
+        }
+        if Instant::now() < at {
+            return Ok(false);
+        }
+        self.pending_suspend_at = None;
         let resumed_from_hw = sys.request_sleep()?;
         if resumed_from_hw {
             self.wake_from_sleep(sys);
             self.render_and_flush(display)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub fn wake_from_sleep(&mut self, sys: &mut dyn SystemControl) {
+        self.pending_suspend_at = None;
         if let Some(prev_b) = self.sleep_saved_brightness.take() {
             let warmth = self.system_status.frontlight_warmth;
             let _ = sys.set_frontlight(prev_b, warmth);
