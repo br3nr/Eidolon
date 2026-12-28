@@ -15,15 +15,17 @@ pub struct KoboSystem {
     white_led: Option<PathBuf>,
     warmth_mixer: Option<PathBuf>,
     warmth_is_0_to_10: bool,
-    /// Saved pre-sleep brightness so `request_sleep()` can illuminate the frontlight
-    /// the instant the kernel exits `mem` suspend — BEFORE `state-extended=0` runs.
-    last_nonzero_brightness: u8,
-    /// Cache battery/charging PMIC I2C reads for 30s to avoid waking the PMIC bus on idle polls.
+    /// Exact brightness active right before `set_frontlight(0, _)` (0 if user was
+    /// reading in sunlight with frontlight off), so deep wake restores accurately
+    /// before `state-extended=0` with zero spurious flash.
+    pre_sleep_brightness: u8,
+    /// Cache battery/charging PMIC I2C reads until these deadlines to avoid waking
+    /// the PMIC bus on idle polls or blocking wake-up frames.
     cached_battery: Cell<u8>,
     cached_charging: Cell<bool>,
-    last_battery_poll: Cell<Option<Instant>>,
+    battery_refresh_after: Cell<Instant>,
     cached_usb: Cell<bool>,
-    last_usb_poll: Cell<Option<Instant>>,
+    usb_refresh_after: Cell<Instant>,
 }
 
 impl KoboSystem {
@@ -48,17 +50,18 @@ impl KoboSystem {
             )
         };
 
+        let now = Instant::now();
         let mut sys = Self {
             status: SystemStatus::default(),
             white_led,
             warmth_mixer,
             warmth_is_0_to_10,
-            last_nonzero_brightness: 35,
+            pre_sleep_brightness: 0,
             cached_battery: Cell::new(100),
             cached_charging: Cell::new(false),
-            last_battery_poll: Cell::new(None),
+            battery_refresh_after: Cell::new(now),
             cached_usb: Cell::new(false),
-            last_usb_poll: Cell::new(None),
+            usb_refresh_after: Cell::new(now),
         };
         sys.refresh_telemetry();
         sys
@@ -84,9 +87,10 @@ impl KoboSystem {
         let now = Instant::now();
         self.cached_battery.set(self.status.battery_percent);
         self.cached_charging.set(self.status.charging);
-        self.last_battery_poll.set(Some(now));
+        self.battery_refresh_after
+            .set(now + Duration::from_secs(30));
         self.cached_usb.set(self.status.usb_connected);
-        self.last_usb_poll.set(Some(now));
+        self.usb_refresh_after.set(now + Duration::from_secs(2));
 
         if let Some(b) = self
             .white_led
@@ -95,9 +99,7 @@ impl KoboSystem {
             .and_then(|s| s.trim().parse::<u8>().ok())
         {
             self.status.frontlight_brightness = b.min(100);
-            if self.status.frontlight_brightness > 0 {
-                self.last_nonzero_brightness = self.status.frontlight_brightness;
-            }
+            self.pre_sleep_brightness = self.status.frontlight_brightness;
         }
 
         if let Some(w_raw) = self
@@ -142,11 +144,7 @@ impl Default for KoboSystem {
 impl SystemControl for KoboSystem {
     fn status(&self) -> SystemStatus {
         let now = Instant::now();
-        let battery_stale = self
-            .last_battery_poll
-            .get()
-            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30));
-        if battery_stale {
+        if now >= self.battery_refresh_after.get() {
             if let Some(cap) = read_u8_sysfs(&[
                 "/sys/class/power_supply/battery/capacity",
                 "/sys/class/power_supply/mc13892_bat/capacity",
@@ -156,16 +154,13 @@ impl SystemControl for KoboSystem {
             if let Some(st) = read_string_sysfs(&["/sys/class/power_supply/battery/status"]) {
                 self.cached_charging.set(st.eq_ignore_ascii_case("charging"));
             }
-            self.last_battery_poll.set(Some(now));
+            self.battery_refresh_after
+                .set(now + Duration::from_secs(30));
         }
 
-        let usb_stale = self
-            .last_usb_poll
-            .get()
-            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2));
-        if usb_stale {
+        if now >= self.usb_refresh_after.get() {
             self.cached_usb.set(read_usb_connected());
-            self.last_usb_poll.set(Some(now));
+            self.usb_refresh_after.set(now + Duration::from_secs(2));
         }
 
         let mut copy = self.status;
@@ -178,8 +173,12 @@ impl SystemControl for KoboSystem {
     fn set_frontlight(&mut self, brightness: u8, warmth: u8) -> Result<()> {
         let b = brightness.min(100);
         let w = warmth.min(100);
-        if b > 0 {
-            self.last_nonzero_brightness = b;
+        // Record the exact pre-sleep brightness whenever the frontlight is turned off
+        // (stays 0 if the user was already reading at 0% brightness).
+        if b == 0 {
+            self.pre_sleep_brightness = self.status.frontlight_brightness;
+        } else {
+            self.pre_sleep_brightness = b;
         }
         if self.status.frontlight_brightness == b && self.status.frontlight_warmth == w {
             return Ok(());
@@ -309,9 +308,9 @@ impl SystemControl for KoboSystem {
         //    before clearing `state-extended=0` (which blocks ~250-350ms waking the Elan
         //    touch controller), so the screen illuminates the instant the CPU resumes!
         let woke_real = matches!(&final_res, Ok(elapsed) if *elapsed >= Duration::from_secs(1));
-        if woke_real && self.last_nonzero_brightness > 0 {
-            self.status.frontlight_brightness = self.last_nonzero_brightness;
-            self.write_frontlight_raw(self.last_nonzero_brightness, self.status.frontlight_warmth);
+        if woke_real && self.pre_sleep_brightness > 0 {
+            self.status.frontlight_brightness = self.pre_sleep_brightness;
+            self.write_frontlight_raw(self.pre_sleep_brightness, self.status.frontlight_warmth);
         }
 
         // 6. Always clear state-extended on resume or error.
@@ -328,13 +327,11 @@ impl SystemControl for KoboSystem {
                     elapsed.as_secs_f64(),
                     ext_ms
                 );
-                // Defer PMIC/USB sysfs refresh by ~2s so wake_from_sleep() renders
+                // Defer PMIC/USB sysfs refresh briefly so wake_from_sleep() renders
                 // immediately without stalling on synchronous BD71828 I2C reads.
                 let now = Instant::now();
-                self.last_battery_poll
-                    .set(now.checked_sub(Duration::from_secs(28)));
-                self.last_usb_poll
-                    .set(now.checked_sub(Duration::from_secs(1)));
+                self.battery_refresh_after.set(now + Duration::from_secs(2));
+                self.usb_refresh_after.set(now + Duration::from_secs(1));
                 // Only treat as a real user wake if we actually stayed suspended >= 1s;
                 // otherwise stay safely on the Sleep lock screen until Power is pressed.
                 Ok(woke_real)

@@ -223,6 +223,7 @@ pub struct EidolonApp {
     pub reader_prefs: ReaderPrefs,
     pub manga_opts: MangaOptions,
     pub turns_since_flash: u32,
+    library_turns_since_flash: u32,
     pub bench_counter: u32,
     pub bench_toggle: bool,
     pub sketch_rect: Rect,
@@ -319,6 +320,7 @@ impl EidolonApp {
             reader_prefs: ReaderPrefs::default(),
             manga_opts: MangaOptions::default(),
             turns_since_flash: 0,
+            library_turns_since_flash: 0,
             bench_counter: 0,
             bench_toggle: false,
             sketch_rect: Rect::new(44, 1280, 1352, 568),
@@ -1169,7 +1171,7 @@ impl EidolonApp {
                 }
                 self.screen = s;
                 self.overlay = Overlay::None;
-                self.turns_since_flash = 0;
+                self.library_turns_since_flash = 0;
                 self.force_redraw(RefreshMode::FullClear);
             }
             Action::ToggleQuickDrawer => {
@@ -1256,9 +1258,9 @@ impl EidolonApp {
                     // every 3rd cover-grid page turn; use fast PartialGray in between so
                     // consecutive button presses feel crisp and snappy with zero ghosting.
                     let mode = if self.view_mode == LibraryViewMode::Grid {
-                        self.turns_since_flash += 1;
-                        if prev_page == 0 || self.page == 0 || self.turns_since_flash >= 3 {
-                            self.turns_since_flash = 0;
+                        self.library_turns_since_flash += 1;
+                        if prev_page == 0 || self.page == 0 || self.library_turns_since_flash >= 3 {
+                            self.library_turns_since_flash = 0;
                             RefreshMode::FullClear
                         } else {
                             RefreshMode::PartialGray
@@ -1276,9 +1278,9 @@ impl EidolonApp {
                     let prev_page = self.page;
                     self.page += 1;
                     let mode = if self.view_mode == LibraryViewMode::Grid {
-                        self.turns_since_flash += 1;
-                        if prev_page == 0 || self.page == 0 || self.turns_since_flash >= 3 {
-                            self.turns_since_flash = 0;
+                        self.library_turns_since_flash += 1;
+                        if prev_page == 0 || self.page == 0 || self.library_turns_since_flash >= 3 {
+                            self.library_turns_since_flash = 0;
                             RefreshMode::FullClear
                         } else {
                             RefreshMode::PartialGray

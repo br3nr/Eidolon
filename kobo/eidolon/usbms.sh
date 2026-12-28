@@ -115,15 +115,24 @@ else
     usleep 150000 2>/dev/null || true
 fi
 
-# Remount /mnt/onboard immediately when clean (fast ~1s return on unplug);
-# only fall back to dosfsck if the initial mount fails (avoids 10-15s full FAT scans).
+# Remount /mnt/onboard immediately when clean (~1s return on clean eject).
+# If mount fails OR the kernel flags an unclean/dirty FAT32 unmount (e.g. cable
+# yanked mid-write without ejecting), run dosfsck -a -w and remount cleanly.
 MOUNT_ARGS="noatime,nodiratime,shortname=mixed,utf8"
-if ! (mount -t vfat -o "${MOUNT_ARGS},tz=UTC" "${PARTITION}" /mnt/onboard >> "${LOG}" 2>&1 || \
-      mount -t vfat -o "${MOUNT_ARGS}" "${PARTITION}" /mnt/onboard >> "${LOG}" 2>&1); then
-    echo "[usbms] initial remount failed; running dosfsck repair..." >> "${LOG}"
-    dosfsck -a -w "${PARTITION}" >> "${LOG}" 2>&1 || true
+mount_onboard() {
     mount -t vfat -o "${MOUNT_ARGS},tz=UTC" "${PARTITION}" /mnt/onboard >> "${LOG}" 2>&1 || \
         mount -t vfat -o "${MOUNT_ARGS}" "${PARTITION}" /mnt/onboard >> "${LOG}" 2>&1
+}
+
+if ! mount_onboard; then
+    echo "[usbms] initial remount failed; running dosfsck repair..." >> "${LOG}"
+    dosfsck -a -w "${PARTITION}" >> "${LOG}" 2>&1 || true
+    mount_onboard
+elif dmesg 2>/dev/null | tail -n 12 | grep -qi "not properly unmounted"; then
+    echo "[usbms] kernel reported dirty FAT volume; repairing with dosfsck..." >> "${LOG}"
+    umount /mnt/onboard >> "${LOG}" 2>&1 || true
+    dosfsck -a -w "${PARTITION}" >> "${LOG}" 2>&1 || true
+    mount_onboard
 fi
 
 if [ -e "/dev/mmcblk1p1" ] && [ -d "/mnt/sd" ]; then

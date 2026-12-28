@@ -23,6 +23,8 @@ typedef struct {
 } EidolonFbInfo;
 
 static uint8_t g_last_mode_code = 255;
+static uint32_t g_view_width = 0;
+static uint32_t g_view_height = 0;
 
 static FBInkConfig make_cfg(uint8_t mode_code) {
     FBInkConfig cfg = { 0 };
@@ -81,6 +83,9 @@ int eidolon_fbink_open(EidolonFbInfo* out_info) {
         fbink_get_state(&cfg, &st);
     }
 
+    g_view_width = st.view_width;
+    g_view_height = st.view_height;
+
     if (out_info != NULL) {
         memset(out_info, 0, sizeof(*out_info));
         out_info->view_width = st.view_width;
@@ -117,7 +122,9 @@ int eidolon_fbink_blit_gray8(
      * Fencing *before* the next update instead of *after* FullClear still lets
      * the EPDC flash asynchronously while Eidolon prefetches & handles input.
      */
-    bool is_fullscreen = (width >= 1000 && height >= 1000);
+    bool is_fullscreen = (g_view_width > 0 && g_view_height > 0 &&
+                          (uint32_t) width * 2 >= g_view_width &&
+                          (uint32_t) height * 2 >= g_view_height);
     if (is_fullscreen || g_last_mode_code == 0 || g_last_mode_code == 1 || g_last_mode_code == 3) {
         if (is_fullscreen || mode_code >= 2 || g_last_mode_code == 3) {
             fbink_wait_for_complete(fbfd, LAST_MARKER);
