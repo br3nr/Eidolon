@@ -761,6 +761,8 @@ fn empty_library_out_of_bounds_actions_and_corrupt_epub_never_panic() {
         author: "Unknown".to_string(),
         format: eidolon_library::BookFormat::Epub,
         shelf: "books".to_string(),
+        series: None,
+        series_index: None,
         file_size: 27,
         mtime: 0,
         progress: 0.0,
@@ -780,4 +782,109 @@ fn empty_library_out_of_bounds_actions_and_corrupt_epub_never_panic() {
         .unwrap();
     assert!(app.reader.as_ref().unwrap().current_page < app.reader.as_ref().unwrap().total_pages());
     let _ = std::fs::remove_file(&bad_epub);
+}
+
+#[test]
+fn series_stacking_volume_drilldown_next_volume_and_sleep_styles_work() {
+    use eidolon_library::{BookFormat, BookRecord};
+    use eidolon_ui::{LibraryEntry, SleepStyle};
+
+    let db = LibraryDb::open_in_memory().unwrap();
+    for v in 1..=3 {
+        db.upsert_book(&BookRecord {
+            id: 0,
+            path: std::path::PathBuf::from(format!("/mnt/onboard/One Piece/vol_{v:03}.kepub.epub")),
+            title: format!("One Piece, Vol. {v:03}: Arc {v}"),
+            author: "Eiichiro Oda".to_string(),
+            format: BookFormat::Epub,
+            shelf: "manga".to_string(),
+            series: Some("One Piece".to_string()),
+            series_index: Some(v as f32),
+            file_size: 80_000_000,
+            mtime: 100 + v as i64,
+            progress: if v == 1 { 0.45 } else { 0.0 },
+            current_page: if v == 1 { 90 } else { 0 },
+            total_pages: 200,
+            last_opened: if v == 1 { 500 } else { 0 },
+            thumb_path: None,
+        })
+        .unwrap();
+    }
+    // Single-volume standalone manga stays unstacked
+    db.upsert_book(&BookRecord {
+        id: 0,
+        path: std::path::PathBuf::from("/mnt/onboard/Made in Abyss.kepub.epub"),
+        title: "Made in Abyss".to_string(),
+        author: "Akihito Tsukushi".to_string(),
+        format: BookFormat::Epub,
+        shelf: "manga".to_string(),
+        series: None,
+        series_index: None,
+        file_size: 50_000_000,
+        mtime: 99,
+        progress: 0.0,
+        current_page: 0,
+        total_pages: 0,
+        last_opened: 0,
+        thumb_path: None,
+    })
+    .unwrap();
+
+    let mut display = SimDisplay::default();
+    let mut sys = SimSystem::default();
+    let mut app = EidolonApp::new(display.device_info(), sys.status(), vec![], &db).unwrap();
+
+    // Manga shelf collapses all 3 One Piece volumes into a single SeriesStack + 1 standalone item
+    app.apply_action(Action::SelectShelf(ShelfKind::Manga), &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.entries.len(), 2);
+    let has_stack = app.entries.iter().any(|e| {
+        matches!(e, LibraryEntry::Series(s) if s.name == "One Piece" && s.volume_count == 3)
+    });
+    assert!(has_stack, "expected One Piece stacked into 1 series card");
+    app.render_and_flush(&mut display).unwrap();
+
+    // Drilling into the One Piece stack lists all 3 volumes in natural volume order (1, 2, 3)
+    app.apply_action(Action::OpenSeries("One Piece".to_string()), &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(app.filter.series.as_deref(), Some("One Piece"));
+    assert_eq!(app.entries.len(), 3);
+    assert_eq!(app.books[0].series_index, Some(1.0));
+    assert_eq!(app.books[1].series_index, Some(2.0));
+    assert_eq!(app.books[2].series_index, Some(3.0));
+    app.render_and_flush(&mut display).unwrap();
+
+    // Opening Vol. 1 populates next_volume_book = Vol. 2, and OpenNextVolume advances cleanly!
+    app.apply_action(Action::StartReading(0), &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(
+        app.next_volume_book.as_ref().and_then(|b| b.series_index),
+        Some(2.0)
+    );
+    app.apply_action(Action::OpenNextVolume, &db, &mut display, &mut sys)
+        .unwrap();
+    assert_eq!(
+        app.next_volume_book.as_ref().and_then(|b| b.series_index),
+        Some(3.0)
+    );
+
+    // Cycle all 3 sleep styles and verify each renders cleanly without panicking
+    app.apply_action(Action::CloseReader, &db, &mut display, &mut sys)
+        .unwrap();
+    for expected in [SleepStyle::FullCover, SleepStyle::Minimal, SleepStyle::FramedCover] {
+        app.apply_action(Action::CycleSleepStyle, &db, &mut display, &mut sys)
+            .unwrap();
+        assert_eq!(app.settings.sleep_style, expected);
+        app.apply_action(Action::Sleep, &db, &mut display, &mut sys)
+            .unwrap();
+        app.render_and_flush(&mut display).unwrap();
+        app.wake_from_sleep(&mut sys);
+        app.render_and_flush(&mut display).unwrap();
+    }
+
+    // Back / CloseSeries exits back to the stacked Manga shelf
+    app.apply_action(Action::CloseSeries, &db, &mut display, &mut sys)
+        .unwrap();
+    assert!(app.filter.series.is_none());
+    assert_eq!(app.entries.len(), 2);
 }

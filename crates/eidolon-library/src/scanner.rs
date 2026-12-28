@@ -117,6 +117,8 @@ fn index_single_file(
     let mut author = "Unknown Author".to_string();
     let mut cover_bytes: Option<Vec<u8>> = None;
     let mut epub_is_manga = false;
+    let mut series: Option<String> = None;
+    let mut series_index: Option<f32> = None;
 
     match format {
         BookFormat::Epub => {
@@ -129,6 +131,8 @@ fn index_single_file(
                 }
                 cover_bytes = meta.cover_bytes;
                 epub_is_manga = meta.is_manga;
+                series = meta.series;
+                series_index = meta.series_index;
             }
         }
         BookFormat::Cbz => {
@@ -137,6 +141,14 @@ fn index_single_file(
             }
         }
         BookFormat::Pdf | BookFormat::Txt => {}
+    }
+
+    if series.is_none() {
+        let (inferred_series, inferred_idx) = infer_series_from_title_and_path(&title, path);
+        series = inferred_series;
+        if series_index.is_none() {
+            series_index = inferred_idx;
+        }
     }
 
     let thumb_path = cover_bytes.and_then(|bytes| {
@@ -157,6 +169,8 @@ fn index_single_file(
         author,
         format,
         shelf,
+        series,
+        series_index,
         file_size,
         mtime,
         progress: 0.0,
@@ -182,7 +196,57 @@ fn same_fat32_timestamp(a: i64, b: i64) -> bool {
     false
 }
 
-fn simple_hash_key(path: &Path) -> String {
+/// Extract the raw embedded cover image bytes for a book (used lazily to render
+/// a full 300 PPI high-resolution sleep screen cover instead of upscaling thumbnails).
+pub fn extract_book_cover_bytes(path: &Path, format: BookFormat) -> Option<Vec<u8>> {
+    match format {
+        BookFormat::Epub => extract_epub_metadata(path).ok().and_then(|m| m.cover_bytes),
+        BookFormat::Cbz => extract_cbz_cover(path).ok().flatten(),
+        BookFormat::Pdf | BookFormat::Txt => None,
+    }
+}
+
+/// Infer `(series_name, volume_number)` from common manga & multi-volume book title
+/// patterns (e.g. `"One Piece, Vol. 001: Romance Dawn"`, `"Berserk Vol. 01"`,
+/// `"Vagabond v03"`, `"Vinland Saga Volume 12"`).
+pub fn infer_series_from_title_and_path(title: &str, _path: &Path) -> (Option<String>, Option<f32>) {
+    let lower = title.to_ascii_lowercase();
+    for marker in [", vol. ", ", vol ", " - vol. ", " - vol ", " vol. ", " vol ", " volume "] {
+        if let Some(pos) = lower.find(marker) {
+            let prefix = title[..pos].trim().trim_end_matches(['-', ',', ':']).trim();
+            let rest = title[pos + marker.len()..].trim_start();
+            let num_str: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if !prefix.is_empty() && !num_str.is_empty() {
+                if let Ok(num) = num_str.trim_end_matches('.').parse::<f32>() {
+                    return (Some(prefix.to_string()), Some(num));
+                }
+            }
+        }
+    }
+    // Shorthand `"Series v01"` pattern
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i] == b' ' && bytes[i + 1] == b'v' && bytes[i + 2].is_ascii_digit() {
+            let prefix = title[..i].trim().trim_end_matches(['-', ',', ':']).trim();
+            let rest = &title[i + 2..];
+            let num_str: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if !prefix.is_empty() && !num_str.is_empty() {
+                if let Ok(num) = num_str.trim_end_matches('.').parse::<f32>() {
+                    return (Some(prefix.to_string()), Some(num));
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
+pub fn simple_hash_key(path: &Path) -> String {
     // FNV-1a 64-bit hash for deterministic, collision-resistant cache filenames.
     let mut h: u64 = 0xcbf29ce484222325;
     for b in path.to_string_lossy().as_bytes() {
@@ -197,6 +261,8 @@ struct ExtractedEpub {
     author: Option<String>,
     cover_bytes: Option<Vec<u8>>,
     is_manga: bool,
+    series: Option<String>,
+    series_index: Option<f32>,
 }
 
 fn extract_epub_metadata(path: &Path) -> Result<ExtractedEpub> {
@@ -225,6 +291,8 @@ fn extract_epub_metadata(path: &Path) -> Result<ExtractedEpub> {
         author: opf.author,
         cover_bytes,
         is_manga: opf.is_manga,
+        series: opf.series,
+        series_index: opf.series_index,
     })
 }
 
@@ -276,6 +344,16 @@ struct ParsedOpf {
     author: Option<String>,
     cover_href: Option<String>,
     is_manga: bool,
+    series: Option<String>,
+    series_index: Option<f32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetaTextKind {
+    None,
+    RenditionLayout,
+    BelongsToCollection,
+    GroupPosition,
 }
 
 fn parse_opf(xml: &str) -> ParsedOpf {
@@ -285,13 +363,15 @@ fn parse_opf(xml: &str) -> ParsedOpf {
     let mut in_creator = false;
     let mut in_contributor = false;
     let mut in_subject = false;
-    let mut in_rendition_layout = false;
+    let mut meta_text_kind = MetaTextKind::None;
 
     let mut title: Option<String> = None;
     let mut author: Option<String> = None;
     let mut cover_id: Option<String> = None;
     let mut cover_href_direct: Option<String> = None;
     let mut is_manga = false;
+    let mut series: Option<String> = None;
+    let mut series_index: Option<f32> = None;
     let mut manifest: HashMap<String, String> = HashMap::new();
 
     loop {
@@ -317,8 +397,14 @@ fn parse_opf(xml: &str) -> ParsedOpf {
                     }
                 } else if local == b"item" {
                     inspect_manifest_item(&e, &mut manifest, &mut cover_href_direct);
-                } else if local == b"meta" && inspect_meta(&e, &mut cover_id, &mut is_manga) {
-                    in_rendition_layout = true;
+                } else if local == b"meta" {
+                    meta_text_kind = inspect_meta(
+                        &e,
+                        &mut cover_id,
+                        &mut is_manga,
+                        &mut series,
+                        &mut series_index,
+                    );
                 }
             }
             Ok(Event::Empty(e)) => {
@@ -327,7 +413,13 @@ fn parse_opf(xml: &str) -> ParsedOpf {
                 if local == b"item" {
                     inspect_manifest_item(&e, &mut manifest, &mut cover_href_direct);
                 } else if local == b"meta" {
-                    inspect_meta(&e, &mut cover_id, &mut is_manga);
+                    inspect_meta(
+                        &e,
+                        &mut cover_id,
+                        &mut is_manga,
+                        &mut series,
+                        &mut series_index,
+                    );
                 }
             }
             Ok(Event::Text(t)) => {
@@ -350,8 +442,23 @@ fn parse_opf(xml: &str) -> ParsedOpf {
                     {
                         is_manga = true;
                     }
-                } else if in_rendition_layout && text.eq_ignore_ascii_case("pre-paginated") {
-                    is_manga = true;
+                } else {
+                    match meta_text_kind {
+                        MetaTextKind::RenditionLayout
+                            if text.eq_ignore_ascii_case("pre-paginated") =>
+                        {
+                            is_manga = true;
+                        }
+                        MetaTextKind::BelongsToCollection if series.is_none() => {
+                            series = Some(text);
+                        }
+                        MetaTextKind::GroupPosition if series_index.is_none() => {
+                            if let Ok(v) = text.parse::<f32>() {
+                                series_index = Some(v);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             Ok(Event::End(e)) => {
@@ -366,7 +473,7 @@ fn parse_opf(xml: &str) -> ParsedOpf {
                 } else if local == b"subject" {
                     in_subject = false;
                 } else if local == b"meta" {
-                    in_rendition_layout = false;
+                    meta_text_kind = MetaTextKind::None;
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -382,6 +489,8 @@ fn parse_opf(xml: &str) -> ParsedOpf {
         author,
         cover_href,
         is_manga,
+        series,
+        series_index,
     }
 }
 
@@ -392,13 +501,15 @@ fn local_name(full: &[u8]) -> &[u8] {
     }
 }
 
-/// Inspect `<meta ...>` attributes for cover ID and fixed-layout/comic manga tags.
-/// Returns `true` if this element has `property="rendition:layout"`.
+/// Inspect `<meta ...>` attributes for cover ID, fixed-layout/comic manga tags,
+/// and Calibre/EPUB3 series metadata.
 fn inspect_meta(
     e: &quick_xml::events::BytesStart<'_>,
     cover_id: &mut Option<String>,
     is_manga: &mut bool,
-) -> bool {
+    series: &mut Option<String>,
+    series_index: &mut Option<f32>,
+) -> MetaTextKind {
     let mut name_val = None;
     let mut content_val = None;
     let mut prop_val = None;
@@ -412,6 +523,14 @@ fn inspect_meta(
     }
     if name_val.as_deref() == Some("cover") {
         *cover_id = content_val.clone();
+    } else if name_val.as_deref() == Some("calibre:series") {
+        if let Some(s) = content_val.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            *series = Some(s.to_string());
+        }
+    } else if name_val.as_deref() == Some("calibre:series_index") {
+        if let Some(v) = content_val.as_deref().and_then(|s| s.trim().parse::<f32>().ok()) {
+            *series_index = Some(v);
+        }
     } else if (name_val.as_deref() == Some("fixed-layout")
         && content_val
             .as_deref()
@@ -423,7 +542,12 @@ fn inspect_meta(
     {
         *is_manga = true;
     }
-    prop_val.as_deref() == Some("rendition:layout")
+    match prop_val.as_deref() {
+        Some("rendition:layout") => MetaTextKind::RenditionLayout,
+        Some("belongs-to-collection") => MetaTextKind::BelongsToCollection,
+        Some("group-position") => MetaTextKind::GroupPosition,
+        _ => MetaTextKind::None,
+    }
 }
 
 fn inspect_manifest_item(

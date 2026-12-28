@@ -43,6 +43,42 @@ pub fn build_and_cache_thumbnail(
     Ok(out_path)
 }
 
+/// Decode encoded cover bytes into a crisp, high-resolution 300 PPI Floyd-Steinberg
+/// dithered grayscale image (`target_w × target_h`, cover-fill cropped) for the Sleep
+/// Screen and cache it on disk so subsequent locks render in ~8 ms with zero decoding.
+pub fn build_and_cache_hd_cover(
+    encoded_image: &[u8],
+    cache_dir: &Path,
+    cache_key: &str,
+    target_w: u32,
+    target_h: u32,
+) -> Result<RawThumbnail> {
+    let out_path = cache_dir.join(format!("{cache_key}_{target_w}x{target_h}.gray8"));
+    if let Ok(existing) = load_thumbnail(&out_path) {
+        if existing.width == target_w && existing.height == target_h {
+            return Ok(existing);
+        }
+    }
+
+    let img = image::load_from_memory(encoded_image).context("failed to decode hd cover image")?;
+    let resized = img.resize_to_fill(target_w, target_h, FilterType::Triangle);
+    let mut gray = resized.to_luma8().into_raw();
+    floyd_steinberg_4bit(&mut gray, target_w as usize, target_h as usize);
+
+    let _ = fs::create_dir_all(cache_dir);
+    let mut blob = Vec::with_capacity(8 + gray.len());
+    blob.extend_from_slice(&target_w.to_le_bytes());
+    blob.extend_from_slice(&target_h.to_le_bytes());
+    blob.extend_from_slice(&gray);
+    let _ = fs::write(&out_path, &blob);
+
+    Ok(RawThumbnail {
+        width: target_w,
+        height: target_h,
+        pixels: gray,
+    })
+}
+
 /// Load a pre-dithered raw thumbnail in a single `fs::read` with zero image decoding.
 pub fn load_thumbnail(path: &Path) -> Result<RawThumbnail> {
     let data = fs::read(path)?;

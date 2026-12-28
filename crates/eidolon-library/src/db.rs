@@ -99,6 +99,7 @@ impl SortOrder {
 #[derive(Debug, Clone, Default)]
 pub struct LibraryFilter {
     pub shelf: Option<ShelfKind>,
+    pub series: Option<String>,
     pub query: String,
     pub sort: SortOrder,
 }
@@ -111,6 +112,8 @@ pub struct BookRecord {
     pub author: String,
     pub format: BookFormat,
     pub shelf: String,
+    pub series: Option<String>,
+    pub series_index: Option<f32>,
     pub file_size: u64,
     pub mtime: i64,
     pub progress: f32,
@@ -171,6 +174,8 @@ impl LibraryDb {
                  author       TEXT NOT NULL,
                  format       TEXT NOT NULL,
                  shelf        TEXT NOT NULL DEFAULT 'books',
+                 series       TEXT,
+                 series_index REAL,
                  file_size    INTEGER NOT NULL DEFAULT 0,
                  mtime        INTEGER NOT NULL DEFAULT 0,
                  progress     REAL NOT NULL DEFAULT 0.0,
@@ -199,6 +204,51 @@ impl LibraryDb {
                  PRIMARY KEY (book_id, day_key)
              );",
         )?;
+        self.migrate_series_columns()?;
+        Ok(())
+    }
+
+    fn migrate_series_columns(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(books)")?;
+        let cols: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        if !cols.contains("series") {
+            self.conn.execute("ALTER TABLE books ADD COLUMN series TEXT", [])?;
+        }
+        if !cols.contains("series_index") {
+            self.conn
+                .execute("ALTER TABLE books ADD COLUMN series_index REAL", [])?;
+        }
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_books_series ON books(series)",
+            [],
+        )?;
+
+        // Backfill series metadata for already-indexed books/manga (e.g. 115 One Piece
+        // volumes already in library.db) without forcing a full re-index on boot.
+        let mut q = self
+            .conn
+            .prepare("SELECT id, title, path FROM books WHERE series IS NULL")?;
+        let rows: Vec<(i64, String, String)> = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .flatten()
+            .collect();
+        drop(q);
+
+        for (id, title, path_s) in rows {
+            let (series, idx) =
+                crate::scanner::infer_series_from_title_and_path(&title, Path::new(&path_s));
+            if let Some(s) = series {
+                let _ = self.conn.execute(
+                    "UPDATE books SET series = ?1, series_index = ?2 WHERE id = ?3",
+                    params![s, idx.map(f64::from), id],
+                );
+            }
+        }
         Ok(())
     }
 
@@ -258,13 +308,15 @@ impl LibraryDb {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
         self.conn.execute(
-            "INSERT INTO books (path, title, author, format, shelf, file_size, mtime, progress, current_page, total_pages, last_opened, thumb_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO books (path, title, author, format, shelf, series, series_index, file_size, mtime, progress, current_page, total_pages, last_opened, thumb_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(path) DO UPDATE SET
                  title = excluded.title,
                  author = excluded.author,
                  format = excluded.format,
                  shelf = excluded.shelf,
+                 series = COALESCE(excluded.series, books.series),
+                 series_index = COALESCE(excluded.series_index, books.series_index),
                  file_size = excluded.file_size,
                  mtime = excluded.mtime,
                  thumb_path = COALESCE(excluded.thumb_path, books.thumb_path)",
@@ -274,6 +326,8 @@ impl LibraryDb {
                 book.author,
                 book.format.as_str(),
                 book.shelf,
+                book.series.as_deref(),
+                book.series_index.map(f64::from),
                 book.file_size as i64,
                 book.mtime,
                 f64::from(book.progress),
@@ -451,10 +505,10 @@ impl LibraryDb {
 
     pub fn list(&self, filter: &LibraryFilter) -> Result<Vec<BookRecord>> {
         let mut sql = String::from(
-            "SELECT id, path, title, author, format, shelf, file_size, mtime, progress, current_page, total_pages, last_opened, thumb_path
+            "SELECT id, path, title, author, format, shelf, series, series_index, file_size, mtime, progress, current_page, total_pages, last_opened, thumb_path
              FROM books WHERE 1=1",
         );
-        let mut owned_params: Vec<String> = Vec::new();
+        let mut owned_params: Vec<rusqlite::types::Value> = Vec::new();
 
         match filter.shelf.unwrap_or(ShelfKind::All) {
             ShelfKind::All => {}
@@ -469,59 +523,63 @@ impl LibraryDb {
             }
         }
 
-        let trimmed = filter.query.trim();
-        if !trimmed.is_empty() {
-            sql.push_str(" AND (title LIKE ?1 COLLATE NOCASE OR author LIKE ?1 COLLATE NOCASE)");
-            owned_params.push(format!("%{trimmed}%"));
+        if let Some(ref ser) = filter.series {
+            sql.push_str(" AND series = ?");
+            owned_params.push(rusqlite::types::Value::Text(ser.clone()));
         }
 
-        match filter.sort {
-            SortOrder::Recent => {
-                sql.push_str(" ORDER BY last_opened DESC, mtime DESC, title COLLATE NOCASE ASC");
-            }
-            SortOrder::Title => {
-                sql.push_str(" ORDER BY title COLLATE NOCASE ASC");
-            }
-            SortOrder::Author => {
-                sql.push_str(" ORDER BY author COLLATE NOCASE ASC, title COLLATE NOCASE ASC");
+        let trimmed = filter.query.trim();
+        if !trimmed.is_empty() {
+            sql.push_str(" AND (title LIKE ? COLLATE NOCASE OR author LIKE ? COLLATE NOCASE)");
+            let pat = format!("%{trimmed}%");
+            owned_params.push(rusqlite::types::Value::Text(pat.clone()));
+            owned_params.push(rusqlite::types::Value::Text(pat));
+        }
+
+        if filter.series.is_some() {
+            // Inside a series drill-down, always keep natural volume order cleanly.
+            sql.push_str(" ORDER BY COALESCE(series_index, 99999.0) ASC, title COLLATE NOCASE ASC");
+        } else {
+            match filter.sort {
+                SortOrder::Recent => {
+                    sql.push_str(" ORDER BY last_opened DESC, mtime DESC, title COLLATE NOCASE ASC");
+                }
+                SortOrder::Title => {
+                    sql.push_str(" ORDER BY title COLLATE NOCASE ASC");
+                }
+                SortOrder::Author => {
+                    sql.push_str(" ORDER BY author COLLATE NOCASE ASC, title COLLATE NOCASE ASC");
+                }
             }
         }
 
         let mut stmt = self.conn.prepare(&sql)?;
-        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<BookRecord> {
-            let path_s: String = row.get(1)?;
-            let fmt_s: String = row.get(4)?;
-            let thumb_s: Option<String> = row.get(12)?;
-            Ok(BookRecord {
-                id: row.get(0)?,
-                path: PathBuf::from(path_s),
-                title: row.get(2)?,
-                author: row.get(3)?,
-                format: BookFormat::from_db(&fmt_s),
-                shelf: row.get(5)?,
-                file_size: row.get::<_, i64>(6)?.max(0) as u64,
-                mtime: row.get(7)?,
-                progress: row.get::<_, f64>(8)? as f32,
-                current_page: row.get(9)?,
-                total_pages: row.get(10)?,
-                last_opened: row.get(11)?,
-                thumb_path: thumb_s.map(PathBuf::from),
-            })
-        };
-
+        let rows = stmt.query_map(rusqlite::params_from_iter(owned_params.iter()), map_book_row)?;
         let mut books = Vec::new();
-        if let Some(q) = owned_params.first() {
-            let rows = stmt.query_map(params![q], map_row)?;
-            for row in rows {
-                books.push(row?);
-            }
-        } else {
-            let rows = stmt.query_map([], map_row)?;
-            for row in rows {
-                books.push(row?);
-            }
+        for row in rows {
+            books.push(row?);
         }
         Ok(books)
+    }
+
+    /// Look up the immediately following volume in the same series (if any).
+    pub fn next_volume_in_series(&self, current: &BookRecord) -> Result<Option<BookRecord>> {
+        let Some(ref ser) = current.series else {
+            return Ok(None);
+        };
+        let cur_idx = f64::from(current.series_index.unwrap_or(0.0));
+        let mut stmt = self.conn.prepare(
+            "SELECT id, path, title, author, format, shelf, series, series_index, file_size, mtime, progress, current_page, total_pages, last_opened, thumb_path
+             FROM books
+             WHERE series = ?1 AND id != ?2 AND COALESCE(series_index, 99999.0) > ?3
+             ORDER BY COALESCE(series_index, 99999.0) ASC, title COLLATE NOCASE ASC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![ser, current.id, cur_idx], map_book_row)?;
+        match rows.next() {
+            Some(r) => Ok(Some(r?)),
+            None => Ok(None),
+        }
     }
 
     /// Seed realistic sample books and manga for the macOS simulator & empty-device demos.
@@ -545,13 +603,21 @@ impl LibraryDb {
         ];
 
         for (idx, (title, author, fmt, shelf, prog, cur, total, opened)) in samples.iter().enumerate() {
+            let demo_path = PathBuf::from(format!(
+                "/mnt/onboard/demo_{idx:02}.{}",
+                fmt.as_str().to_ascii_lowercase()
+            ));
+            let (series, series_index) =
+                crate::scanner::infer_series_from_title_and_path(title, &demo_path);
             self.upsert_book(&BookRecord {
                 id: 0,
-                path: PathBuf::from(format!("/mnt/onboard/demo_{idx:02}.{}", fmt.as_str().to_ascii_lowercase())),
+                path: demo_path,
                 title: (*title).to_string(),
                 author: (*author).to_string(),
                 format: *fmt,
                 shelf: (*shelf).to_string(),
+                series,
+                series_index,
                 file_size: 4_200_000,
                 mtime: *opened,
                 progress: *prog,
@@ -563,6 +629,30 @@ impl LibraryDb {
         }
         Ok(())
     }
+}
+
+fn map_book_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BookRecord> {
+    let path_s: String = row.get(1)?;
+    let fmt_s: String = row.get(4)?;
+    let series_idx: Option<f64> = row.get(7)?;
+    let thumb_s: Option<String> = row.get(14)?;
+    Ok(BookRecord {
+        id: row.get(0)?,
+        path: PathBuf::from(path_s),
+        title: row.get(2)?,
+        author: row.get(3)?,
+        format: BookFormat::from_db(&fmt_s),
+        shelf: row.get(5)?,
+        series: row.get(6)?,
+        series_index: series_idx.map(|v| v as f32),
+        file_size: row.get::<_, i64>(8)?.max(0) as u64,
+        mtime: row.get(9)?,
+        progress: row.get::<_, f64>(10)? as f32,
+        current_page: row.get(11)?,
+        total_pages: row.get(12)?,
+        last_opened: row.get(13)?,
+        thumb_path: thumb_s.map(PathBuf::from),
+    })
 }
 
 fn current_day_key() -> i64 {

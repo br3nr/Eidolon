@@ -7,6 +7,36 @@ use anyhow::Result;
 use eidolon_reader::{DitherMode, MangaOptions, ReaderPrefs};
 use serde::{Deserialize, Serialize};
 
+/// Visual layout for the locked Sleep Screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SleepStyle {
+    /// Editorial gallery mat with high-res dithered book cover, title, author & progress.
+    #[default]
+    FramedCover,
+    /// Edge-to-edge full-screen high-res dithered book cover with a quiet paper colophon pill.
+    FullCover,
+    /// Minimal typography-only almanac card (no cover image).
+    Minimal,
+}
+
+impl SleepStyle {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::FramedCover => Self::FullCover,
+            Self::FullCover => Self::Minimal,
+            Self::Minimal => Self::FramedCover,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FramedCover => "Cover",
+            Self::FullCover => "Full Cover",
+            Self::Minimal => "Minimal",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UserSettings {
     pub font_size: f32,
@@ -30,6 +60,9 @@ pub struct UserSettings {
     pub night_mode: bool,
     /// Idle minutes before rendering the book-cover sleep screen & suspending (0 = Off).
     pub auto_sleep_mins: u16,
+    /// Visual presentation of the lock/sleep screen (`FramedCover`, `FullCover`, `Minimal`).
+    #[serde(default)]
+    pub sleep_style: SleepStyle,
     pub list_view: bool,
 }
 
@@ -56,6 +89,7 @@ impl Default for UserSettings {
             swap_page_buttons: false,
             night_mode: false,
             auto_sleep_mins: 10,
+            sleep_style: SleepStyle::FramedCover,
             list_view: false,
         }
     }
@@ -117,6 +151,10 @@ impl UserSettings {
             3 => 6,
             _ => 1,
         };
+    }
+
+    pub fn cycle_sleep_style(&mut self) {
+        self.sleep_style = self.sleep_style.next();
     }
 
     pub fn auto_sleep_label(&self) -> String {

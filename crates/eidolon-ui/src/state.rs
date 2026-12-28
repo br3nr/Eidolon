@@ -15,14 +15,35 @@ use eidolon_hal::{
     SystemStatus, TouchPhase,
 };
 use eidolon_library::{
-    load_thumbnail, BookRecord, BookmarkRecord, LibraryDb, LibraryFilter, RawThumbnail,
-    ReadingStats, ShelfKind, SortOrder,
+    build_and_cache_hd_cover, extract_book_cover_bytes, load_thumbnail, simple_hash_key,
+    BookRecord, BookmarkRecord, LibraryDb, LibraryFilter, RawThumbnail, ReadingStats, ShelfKind,
+    SortOrder,
 };
 use eidolon_notes::{export_page_svg, Notebook, NotesDb, PageTemplate, PenTool, StrokePoint, VectorStroke};
 use eidolon_reader::{BookSession, MangaOptions, PageRender, ReaderKind, ReaderPrefs};
 
 use crate::render;
 use crate::settings::UserSettings;
+
+/// Stacked multi-volume series card synthesized from books sharing `series: Some(name)`.
+#[derive(Debug, Clone)]
+pub struct SeriesStack {
+    pub name: String,
+    pub author: String,
+    pub volume_count: usize,
+    pub finished_count: usize,
+    /// Index into `EidolonApp::books` for the representative active/first volume cover.
+    pub cover_book_idx: usize,
+    pub active_vol_label: String,
+    pub progress: f32,
+}
+
+/// Top-level Library display entry: either a standalone book or a stacked multi-volume series.
+#[derive(Debug, Clone)]
+pub enum LibraryEntry {
+    Book(usize),
+    Series(SeriesStack),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -76,6 +97,8 @@ pub enum Action {
     ToggleQuickDrawer,
     CloseOverlay,
     SelectShelf(ShelfKind),
+    OpenSeries(String),
+    CloseSeries,
     CycleSort,
     ToggleViewMode,
     OpenSearch,
@@ -88,6 +111,7 @@ pub enum Action {
     BookMarkFinished(usize),
     BookResetProgress(usize),
     StartReading(usize),
+    OpenNextVolume,
     CloseReader,
     ToggleReaderHud,
     OpenReaderToc,
@@ -114,6 +138,7 @@ pub enum Action {
     ToggleSwapButtons,
     ToggleNightMode,
     CycleAutoSleep,
+    CycleSleepStyle,
     FullRefresh,
     Sleep,
     StartUsbMode,
@@ -195,6 +220,7 @@ pub struct EidolonApp {
     pub filter: LibraryFilter,
     pub page: usize,
     pub books: Vec<BookRecord>,
+    pub entries: Vec<LibraryEntry>,
     pub device_info: DeviceInfo,
     pub system_status: SystemStatus,
     pub wifi_server_active: bool,
@@ -217,6 +243,7 @@ pub struct EidolonApp {
     pub reader_bookmarks: Vec<BookmarkRecord>,
     pub toc_show_bookmarks: bool,
     pub reader_page_annotations: Vec<VectorStroke>,
+    pub next_volume_book: Option<BookRecord>,
     pub reading_stats: ReadingStats,
     pub reading_week: [u32; 7],
     page_entered_at: Instant,
@@ -257,6 +284,7 @@ pub struct EidolonApp {
     touch_down_pos: Option<(i32, i32)>,
     pub hits: Vec<HitTarget>,
     thumb_cache: HashMap<PathBuf, Option<Arc<RawThumbnail>>>,
+    sleep_hd_cache: Option<(i64, u32, u32, Arc<RawThumbnail>)>,
     pub atlas: FontAtlas,
     pub canvas: Canvas,
     needs_redraw: Option<RefreshMode>,
@@ -273,6 +301,7 @@ impl EidolonApp {
             shelf: Some(ShelfKind::All),
             query: String::new(),
             sort: SortOrder::Recent,
+            series: None,
         };
         let books = db.list(&filter)?;
         let canvas = Canvas::new(device_info.width, device_info.height);
@@ -285,6 +314,7 @@ impl EidolonApp {
         };
         let reading_stats = db.reading_stats_today(None).unwrap_or_default();
         let reading_week = db.reading_week_days().unwrap_or([0; 7]);
+        let entries = build_library_entries(&books, &filter);
         Ok(Self {
             screen: Screen::Library,
             view_mode: LibraryViewMode::Grid,
@@ -292,6 +322,7 @@ impl EidolonApp {
             filter,
             page: 0,
             books,
+            entries,
             device_info,
             system_status,
             wifi_server_active: false,
@@ -314,6 +345,7 @@ impl EidolonApp {
             reader_bookmarks: Vec::new(),
             toc_show_bookmarks: false,
             reader_page_annotations: Vec::new(),
+            next_volume_book: None,
             reading_stats,
             reading_week,
             page_entered_at: Instant::now(),
@@ -354,6 +386,7 @@ impl EidolonApp {
             touch_down_pos: None,
             hits: Vec::new(),
             thumb_cache: HashMap::new(),
+            sleep_hd_cache: None,
             atlas: FontAtlas::new(),
             canvas,
             needs_redraw: Some(RefreshMode::FullClear),
@@ -550,16 +583,56 @@ impl EidolonApp {
 
     pub fn total_pages(&self) -> usize {
         let per = self.items_per_page();
-        self.books.len().div_ceil(per).max(1)
+        self.entries.len().div_ceil(per).max(1)
     }
 
     pub fn reload_books(&mut self, db: &LibraryDb) -> Result<()> {
         self.books = db.list(&self.filter)?;
+        self.entries = build_library_entries(&self.books, &self.filter);
         let max_page = self.total_pages().saturating_sub(1);
         if self.page > max_page {
             self.page = max_page;
         }
         Ok(())
+    }
+
+    /// Return a crisp 300 PPI Floyd-Steinberg dithered cover for the Sleep Screen
+    /// (`target_w × target_h`), caching the raw `.gray8` image on disk once so
+    /// subsequent locks render in ~8 ms without upscaling a low-res gallery thumbnail.
+    pub fn sleep_hd_cover_for(
+        &mut self,
+        book: &BookRecord,
+        target_w: u32,
+        target_h: u32,
+    ) -> Option<Arc<RawThumbnail>> {
+        if let Some((bid, w, h, ref cached)) = self.sleep_hd_cache {
+            if bid == book.id && w == target_w && h == target_h {
+                return Some(cached.clone());
+            }
+        }
+        if book.path.exists() {
+            let key = simple_hash_key(&book.path);
+            let hd_path = self
+                .addons_thumb_dir
+                .join(format!("{key}_{target_w}x{target_h}.gray8"));
+            if let Ok(loaded) = load_thumbnail(&hd_path) {
+                if loaded.width == target_w && loaded.height == target_h {
+                    let arc = Arc::new(loaded);
+                    self.sleep_hd_cache = Some((book.id, target_w, target_h, arc.clone()));
+                    return Some(arc);
+                }
+            }
+            if let Some(bytes) = extract_book_cover_bytes(&book.path, book.format) {
+                if let Ok(built) =
+                    build_and_cache_hd_cover(&bytes, &self.addons_thumb_dir, &key, target_w, target_h)
+                {
+                    let arc = Arc::new(built);
+                    self.sleep_hd_cache = Some((book.id, target_w, target_h, arc.clone()));
+                    return Some(arc);
+                }
+            }
+        }
+        self.thumbnail_for(book)
     }
 
     pub fn thumbnail_for(&mut self, book: &BookRecord) -> Option<Arc<RawThumbnail>> {
@@ -1187,13 +1260,37 @@ impl EidolonApp {
                 if self.overlay != Overlay::None {
                     self.overlay = Overlay::None;
                     self.force_redraw(RefreshMode::PartialGray);
+                } else if self.screen == Screen::Library && self.filter.series.is_some() {
+                    self.filter.series = None;
+                    self.page = 0;
+                    self.library_turns_since_flash = 0;
+                    self.reload_books(db)?;
+                    self.force_redraw(RefreshMode::FullClear);
                 }
             }
             Action::SelectShelf(shelf) => {
                 self.filter.shelf = Some(shelf);
+                self.filter.series = None;
                 self.page = 0;
+                self.library_turns_since_flash = 0;
                 self.reload_books(db)?;
                 self.force_redraw(RefreshMode::FullClear);
+            }
+            Action::OpenSeries(series_name) => {
+                self.filter.series = Some(series_name);
+                self.page = 0;
+                self.library_turns_since_flash = 0;
+                self.reload_books(db)?;
+                self.force_redraw(RefreshMode::FullClear);
+            }
+            Action::CloseSeries => {
+                if self.filter.series.is_some() {
+                    self.filter.series = None;
+                    self.page = 0;
+                    self.library_turns_since_flash = 0;
+                    self.reload_books(db)?;
+                    self.force_redraw(RefreshMode::FullClear);
+                }
             }
             Action::CycleSort => {
                 self.filter.sort = self.filter.sort.next();
@@ -1315,36 +1412,20 @@ impl EidolonApp {
             }
             Action::StartReading(idx) => {
                 if let Some(book) = self.books.get(idx).cloned() {
-                    let mut session = BookSession::open(
-                        &book,
-                        self.device_info.width,
-                        self.device_info.height,
-                        self.reader_prefs,
-                        self.manga_opts,
-                        &mut self.atlas,
-                    )?;
-                    let rendered = session.render_current_page(&mut self.atlas)?;
-                    let _ = db.touch_opened(
-                        book.id,
-                        rendered.page as u32,
-                        rendered.total_pages as u32,
-                    );
-                    self.reader_page = Some(rendered);
-                    self.reader = Some(session);
-                    self.toc_show_bookmarks = false;
-                    self.page_entered_at = Instant::now();
-                    self.reading_stats = db.reading_stats_today(Some(book.id)).unwrap_or_default();
-                    self.reload_reader_extras(db);
-                    self.turns_since_flash = 0;
-                    self.screen = Screen::Reader;
-                    self.overlay = Overlay::None;
-                    self.force_redraw(RefreshMode::FullClear);
+                    self.open_book_in_reader(book, db)?;
+                }
+            }
+            Action::OpenNextVolume => {
+                if let Some(next_book) = self.next_volume_book.clone() {
+                    self.persist_reader_progress(db);
+                    self.open_book_in_reader(next_book, db)?;
                 }
             }
             Action::CloseReader => {
                 self.persist_reader_progress(db);
                 self.reader = None;
                 self.reader_page = None;
+                self.next_volume_book = None;
                 self.reader_bookmarks.clear();
                 self.reader_page_annotations.clear();
                 self.reading_stats = db.reading_stats_today(None).unwrap_or_default();
@@ -1536,6 +1617,11 @@ impl EidolonApp {
             }
             Action::CycleAutoSleep => {
                 self.settings.cycle_auto_sleep();
+                self.save_settings();
+                self.force_redraw(RefreshMode::PartialGray);
+            }
+            Action::CycleSleepStyle => {
+                self.settings.cycle_sleep_style();
                 self.save_settings();
                 self.force_redraw(RefreshMode::PartialGray);
             }
@@ -1866,6 +1952,31 @@ impl EidolonApp {
         Ok(AppSignal::Continue)
     }
 
+    fn open_book_in_reader(&mut self, book: BookRecord, db: &LibraryDb) -> Result<()> {
+        let mut session = BookSession::open(
+            &book,
+            self.device_info.width,
+            self.device_info.height,
+            self.reader_prefs,
+            self.manga_opts,
+            &mut self.atlas,
+        )?;
+        let rendered = session.render_current_page(&mut self.atlas)?;
+        let _ = db.touch_opened(book.id, rendered.page as u32, rendered.total_pages as u32);
+        self.next_volume_book = db.next_volume_in_series(&book).unwrap_or(None);
+        self.reader_page = Some(rendered);
+        self.reader = Some(session);
+        self.toc_show_bookmarks = false;
+        self.page_entered_at = Instant::now();
+        self.reading_stats = db.reading_stats_today(Some(book.id)).unwrap_or_default();
+        self.reload_reader_extras(db);
+        self.turns_since_flash = 0;
+        self.screen = Screen::Reader;
+        self.overlay = Overlay::None;
+        self.force_redraw(RefreshMode::FullClear);
+        Ok(())
+    }
+
     fn step_reader(&mut self, delta: i32, db: &LibraryDb) -> Result<()> {
         let Some(ref mut session) = self.reader else {
             return Ok(());
@@ -1961,4 +2072,89 @@ impl EidolonApp {
             );
         }
     }
+}
+
+/// Group books sharing the same `series: Some(name)` into a stacked `LibraryEntry::Series`
+/// when browsing top-level shelves (All / Books / Manga) with >= 2 volumes in the series.
+/// Inside a series drill-down, search query, or Reading shelf, every volume is shown flat.
+fn build_library_entries(books: &[BookRecord], filter: &LibraryFilter) -> Vec<LibraryEntry> {
+    let allow_stacking = filter.series.is_none()
+        && filter.query.trim().is_empty()
+        && filter.shelf != Some(ShelfKind::Reading);
+    if !allow_stacking {
+        return (0..books.len()).map(LibraryEntry::Book).collect();
+    }
+
+    // Count volumes per series name so single-volume works stay as standalone books.
+    let mut series_counts: HashMap<&str, usize> = HashMap::new();
+    for b in books {
+        if let Some(ref s) = b.series {
+            *series_counts.entry(s.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    let mut entries = Vec::with_capacity(books.len());
+    let mut emitted_series: HashMap<&str, usize> = HashMap::new();
+
+    for (idx, b) in books.iter().enumerate() {
+        if let Some(ref ser) = b.series {
+            if series_counts.get(ser.as_str()).copied().unwrap_or(0) >= 2 {
+                if emitted_series.contains_key(ser.as_str()) {
+                    continue;
+                }
+                // Gather all indices belonging to this series.
+                let mut members: Vec<usize> = books
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| (m.series.as_deref() == Some(ser.as_str())).then_some(i))
+                    .collect();
+                // Sort members by volume order to pick Vol. 1 cleanly if none opened yet.
+                members.sort_by(|&a, &b_i| {
+                    let ia = books[a].series_index.unwrap_or(99999.0);
+                    let ib = books[b_i].series_index.unwrap_or(99999.0);
+                    ia.total_cmp(&ib).then_with(|| books[a].title.cmp(&books[b_i].title))
+                });
+
+                let volume_count = members.len();
+                let finished_count = members.iter().filter(|&&i| books[i].progress >= 0.99).count();
+                // Prefer the most recently opened in-progress volume, otherwise the first unread volume.
+                let cover_book_idx = members
+                    .iter()
+                    .copied()
+                    .filter(|&i| books[i].last_opened > 0 && books[i].progress < 0.99)
+                    .max_by_key(|&i| books[i].last_opened)
+                    .or_else(|| members.iter().copied().find(|&i| books[i].progress < 0.99))
+                    .unwrap_or(members[0]);
+
+                let rep = &books[cover_book_idx];
+                let active_vol_label = if let Some(vnum) = rep.series_index {
+                    if (vnum - vnum.round()).abs() < 0.01 {
+                        format!("Vol. {}", vnum.round() as u32)
+                    } else {
+                        format!("Vol. {vnum:.1}")
+                    }
+                } else {
+                    format!("{volume_count} vols")
+                };
+
+                let progress = members.iter().map(|&i| books[i].progress).sum::<f32>()
+                    / (volume_count.max(1) as f32);
+
+                let entry_idx = entries.len();
+                emitted_series.insert(ser.as_str(), entry_idx);
+                entries.push(LibraryEntry::Series(SeriesStack {
+                    name: ser.clone(),
+                    author: rep.author.clone(),
+                    volume_count,
+                    finished_count,
+                    cover_book_idx,
+                    active_vol_label,
+                    progress,
+                }));
+                continue;
+            }
+        }
+        entries.push(LibraryEntry::Book(idx));
+    }
+    entries
 }

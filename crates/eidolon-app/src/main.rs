@@ -535,8 +535,53 @@ fn run_sim_snapshots(out_dir: PathBuf, lib_dir: Option<PathBuf>) -> Result<()> {
     app.render_and_flush(&mut display)?;
     display.save_png(&out_dir.join("14_usb_prompt.png"))?;
 
+    // 15. Manga Series Stacking (Grid) & 16. Series Drill-Down
+    app.apply_action(Action::CloseOverlay, &db, &mut display, &mut sys)?;
+    for vol in 1..=3 {
+        db.upsert_book(&eidolon_library::BookRecord {
+            id: 0,
+            path: std::path::PathBuf::from(format!("/demo/one_piece_v{vol:03}.kepub.epub")),
+            title: format!("One Piece, Vol. {vol:03}"),
+            author: "Eiichiro Oda".to_string(),
+            format: eidolon_library::BookFormat::Epub,
+            shelf: "manga".to_string(),
+            series: Some("One Piece".to_string()),
+            series_index: Some(vol as f32),
+            file_size: 42_000_000,
+            mtime: 100 + vol,
+            progress: if vol == 1 { 0.45 } else { 0.0 },
+            current_page: if vol == 1 { 90 } else { 0 },
+            total_pages: 200,
+            last_opened: if vol == 1 { 1_900_000_000 } else { 0 },
+            thumb_path: None,
+        })?;
+    }
+    app.apply_action(
+        Action::SelectShelf(eidolon_library::ShelfKind::Manga),
+        &db,
+        &mut display,
+        &mut sys,
+    )?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("15_series_stack.png"))?;
+
+    app.apply_action(
+        Action::OpenSeries("One Piece".to_string()),
+        &db,
+        &mut display,
+        &mut sys,
+    )?;
+    app.render_and_flush(&mut display)?;
+    display.save_png(&out_dir.join("16_series_drilldown.png"))?;
+
+    // 17. Minimal Typography Sleep Screen
+    app.apply_action(Action::CycleSleepStyle, &db, &mut display, &mut sys)?;
+    app.apply_action(Action::CycleSleepStyle, &db, &mut display, &mut sys)?;
+    app.apply_action(Action::Sleep, &db, &mut display, &mut sys)?;
+    display.save_png(&out_dir.join("17_sleep_minimal.png"))?;
+
     println!(
-        "Generated 14 snapshots in {} ({} total display flushes recorded).",
+        "Generated 17 snapshots in {} ({} total display flushes recorded).",
         out_dir.display(),
         display.history.len()
     );
